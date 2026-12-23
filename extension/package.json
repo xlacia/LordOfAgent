@@ -1,0 +1,299 @@
+{
+  "name": "lordofagent",
+  "displayName": "LordOfAgent",
+  "description": "Move visible conversation turns between native CLI TUIs (Claude Code, Codex CLI, agy) in VS Code integrated terminals.",
+  "version": "0.9.3",
+  "license": "MIT",
+  "publisher": "lordofagent",
+  "engines": {
+    "vscode": "^1.90.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "main": "./out/extension.js",
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "lordOfAgent",
+          "title": "LoA",
+          "icon": "media/hub-activity.svg"
+        }
+      ]
+    },
+    "views": {
+      "lordOfAgent": [
+        {
+          "type": "webview",
+          "id": "lordOfAgent.sidebar",
+          "name": "LoA"
+        }
+      ]
+    },
+    "commands": [
+      {
+        "command": "lordOfAgent.attach",
+        "title": "LordOfAgent: 附加会话上下文",
+        "icon": "$(add)"
+      },
+      {
+        "command": "lordOfAgent.nextPending",
+        "title": "LordOfAgent: 跳转到下一个待处理"
+      },
+      {
+        "command": "lordOfAgent.newTerminal",
+        "title": "LordOfAgent: ＋ 新终端",
+        "icon": "$(add)"
+      },
+      {
+        "command": "lordOfAgent.bindTerminal",
+        "title": "LordOfAgent: 绑定终端到会话…"
+      },
+      {
+        "command": "lordOfAgent.openPreview",
+        "title": "LordOfAgent: 打开附加预览"
+      },
+      {
+        "command": "lordOfAgent.togglePause",
+        "title": "LordOfAgent: 暂停/恢复桥接"
+      },
+      {
+        "command": "lordOfAgent.installHooksDryRun",
+        "title": "LordOfAgent: 预览钩子配置 (dry-run)"
+      },
+      {
+        "command": "lordOfAgent.attachSwitchMode",
+        "title": "LordOfAgent: 切换附加内容形态"
+      },
+      {
+        "command": "lordOfAgent.attachOpenPreview",
+        "title": "LordOfAgent: 打开附加预览面板"
+      },
+      {
+        "command": "lordOfAgent.checkSkipShell",
+        "title": "LordOfAgent: 检查终端快捷键配置"
+      },
+      {
+        "command": "lordOfAgent.handleUnconfirmed",
+        "title": "LordOfAgent: 处理未确认交接"
+      },
+      {
+        "command": "lordOfAgent.focusSession",
+        "title": "LordOfAgent: 聚焦会话终端"
+      },
+      {
+        "command": "lordOfAgent.openSidebar",
+        "title": "LordOfAgent: 打开侧栏"
+      },
+      {
+        "command": "lordOfAgent.openMonitor",
+        "title": "LordOfAgent: 打开监视窗"
+      },
+      {
+        "command": "lordOfAgent.openSettings",
+        "title": "LordOfAgent: 打开设置",
+        "icon": "$(gear)"
+      },
+      {
+        "command": "lordOfAgent.createCard",
+        "title": "LordOfAgent: ＋ 新卡片",
+        "icon": "$(add)"
+      },
+      {
+        "command": "lordOfAgent.showPendingBatches",
+        "title": "LordOfAgent: 查看全部待附"
+      },
+      {
+        "command": "lordOfAgent.sendFromSource",
+        "title": "LordOfAgent: 发给…"
+      },
+      {
+        "command": "lordOfAgent.sendLatestToPinned",
+        "title": "LordOfAgent: 发送当前会话最新完整轮给快捷目标"
+      },
+      {
+        "command": "lordOfAgent.reopenSession",
+        "title": "LordOfAgent: 重新打开已关闭对话"
+      },
+      {
+        "command": "lordOfAgent.locateTerminal",
+        "title": "LordOfAgent: 定位终端…"
+      },
+      {
+        "command": "lordOfAgent.hooksPlan",
+        "title": "LordOfAgent: 预览 Hooks 计划"
+      },
+      {
+        "command": "lordOfAgent.hooksApply",
+        "title": "LordOfAgent: 应用 Hooks（备份后写入）"
+      },
+      {
+        "command": "lordOfAgent.hooksRemove",
+        "title": "LordOfAgent: 安全移除托管 Hooks"
+      },
+      {
+        "command": "lordOfAgent.importSession",
+        "title": "LordOfAgent: 手动导入对话"
+      },
+      {
+        "command": "lordOfAgent.doctor",
+        "title": "LordOfAgent: 环境与版本诊断 (doctor)"
+      },
+      {
+        "command": "lordOfAgent.installSkills",
+        "title": "LordOfAgent: 安装通用技能模板 (skills)"
+      },
+      {
+        "command": "lordOfAgent.cleanupIntegrations",
+        "title": "LordOfAgent: 清理所有集成"
+      },
+      {
+        "command": "lordOfAgent.hotUpdate",
+        "title": "LordOfAgent: 热更新"
+      }
+    ],
+    "keybindings": [
+      {
+        "command": "lordOfAgent.attach",
+        "key": "ctrl+alt+h"
+      },
+      {
+        "command": "lordOfAgent.nextPending",
+        "key": "ctrl+alt+j"
+      },
+      {
+        "command": "lordOfAgent.attachSwitchMode",
+        "key": "alt+c",
+        "when": "inQuickOpen && lordOfAgent.attachStep == 2"
+      },
+      {
+        "command": "lordOfAgent.attachOpenPreview",
+        "key": "alt+p",
+        "when": "inQuickOpen && lordOfAgent.attachStep == 2"
+      }
+    ],
+    "menus": {
+      "view/title": [
+        {
+          "command": "lordOfAgent.openSettings",
+          "when": "view == lordOfAgent.sidebar",
+          "group": "navigation"
+        },
+        {
+          "command": "lordOfAgent.newTerminal",
+          "when": "view == lordOfAgent.sidebar",
+          "group": "secondary"
+        },
+        {
+          "command": "lordOfAgent.togglePause",
+          "when": "view == lordOfAgent.sidebar",
+          "group": "secondary"
+        },
+        {
+          "command": "lordOfAgent.installHooksDryRun",
+          "when": "view == lordOfAgent.sidebar",
+          "group": "secondary"
+        },
+        {
+          "command": "lordOfAgent.checkSkipShell",
+          "when": "view == lordOfAgent.sidebar",
+          "group": "secondary"
+        }
+      ],
+      "commandPalette": [
+        {
+          "command": "lordOfAgent.attachSwitchMode",
+          "when": "false"
+        },
+        {
+          "command": "lordOfAgent.attachOpenPreview",
+          "when": "false"
+        },
+        {
+          "command": "lordOfAgent.openSidebar",
+          "when": "false"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "LordOfAgent",
+      "properties": {
+        "lordOfAgent.stateDir": {
+          "type": "string",
+          "scope": "application",
+          "default": "",
+          "description": "Override state directory (defaults to LORDOFAGENT_STATE_DIR or %LOCALAPPDATA%\\LordOfAgent\\state)."
+        },
+        "lordOfAgent.pythonPath": {
+          "type": "string",
+          "scope": "application",
+          "default": "",
+          "description": "Python executable path (auto-resolves via LORDOFAGENT_PYTHON, user profile.json paths.python, py -3, or python on PATH when empty)."
+        },
+        "lordOfAgent.coreHubPath": {
+          "type": "string",
+          "scope": "application",
+          "default": "",
+          "description": "Optional override path to core/hub.py (when set, overrides LORDOFAGENT_CORE_HUB_PATH, the auto-resolved deployed versioned shim at %LOCALAPPDATA%\\LordOfAgent\\runtime\\core\\hub.py, and the extension-bundled runtime/core/hub.py fallback)."
+        },
+        "lordOfAgent.enableSound": {
+          "type": "boolean",
+          "default": false,
+          "description": "Play an optional sound when an approval prompt arrives."
+        },
+        "lordOfAgent.enableWindowsToast": {
+          "type": "boolean",
+          "default": false,
+          "description": "Show an optional Windows toast notification when an approval prompt arrives."
+        },
+        "lordOfAgent.flashTaskbar": {
+          "type": "boolean",
+          "default": true,
+          "description": "Flash the VS Code taskbar button when a background task completes, fails, waits for approval, or waits for user action."
+        },
+        "lordOfAgent.taskNotifications": {
+          "type": "boolean",
+          "default": false,
+          "description": "Show VS Code in-window toast notifications when background tasks finish or fail (off by default; taskbar flash is used instead)."
+        },
+        "lordOfAgent.skipShellOnboarding": {
+          "type": "boolean",
+          "default": true,
+          "description": "Prompt to add Hub keyboard shortcuts to terminal.integrated.commandsToSkipShell."
+        },
+        "lordOfAgent.terminalPrelude": {
+          "type": "string",
+          "scope": "application",
+          "default": "",
+          "description": "Optional PowerShell snippet run before each Hub-launched CLI (for example activating an environment before starting codex or agy)."
+        },
+        "lordOfAgent.sourcePath": {
+          "type": "string",
+          "scope": "application",
+          "default": "",
+          "description": "Local LordOfAgent source checkout path used by 'LordOfAgent: 热更新' (for example C:\\path\\to\\LordOfAgent)."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "stage:runtime": "node scripts/stageRuntime.js",
+    "vscode:prepublish": "npm run stage:runtime && npm run compile",
+    "compile": "tsc -p ./",
+    "watch": "tsc -watch -p ./",
+    "package": "vsce package --allow-missing-repository"
+  },
+  "devDependencies": {
+    "@types/mocha": "^10.0.10",
+    "@types/node": "^22.0.0",
+    "@types/vscode": "^1.90.0",
+    "@vscode/test-electron": "^2.4.1",
+    "@vscode/vsce": "^3.2.2",
+    "mocha": "^10.8.2",
+    "typescript": "^5.6.3"
+  }
+}

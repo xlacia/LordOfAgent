@@ -1,0 +1,43 @@
+{
+  "schemaVersion": 1,
+  "default": "deny",
+  "rules": [
+    {
+      "caller": [
+        "human"
+      ],
+      "target": [
+        "claude",
+        "codex",
+        "agy"
+      ],
+      "actions": {
+        "launch_new": "allow",
+        "resume": "allow",
+        "stage_into_interactive": "allow",
+        "read": "allow"
+      }
+    },
+    {
+      "caller": [
+        "claude",
+        "codex",
+        "agy"
+      ],
+      "target": [
+        "claude",
+        "codex",
+        "agy"
+      ],
+      "actions": {
+        "launch_new": "allow",
+        "resume": "allow",
+        "stage_into_interactive": "deny",
+        "read": "allow"
+      },
+      "constraints": {
+        "resumeScope": "owned_task_tree"
+      }
+    }
+  ]
+}

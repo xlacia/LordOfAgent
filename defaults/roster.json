@@ -1,0 +1,69 @@
+{
+  "schemaVersion": 1,
+  "targets": {
+    "codex": {
+      "cli": "codex",
+      "aliases": [
+        "codex"
+      ],
+      "kind": "launch",
+      "model": null,
+      "effort": null,
+      "allowedEfforts": [
+        "high",
+        "medium",
+        "low"
+      ],
+      "neverLaunch": false,
+      "label": "codex",
+      "description": "OpenAI Codex CLI (CLI default model)"
+    },
+    "agy": {
+      "cli": "agy",
+      "aliases": [
+        "agy"
+      ],
+      "kind": "launch",
+      "model": null,
+      "effort": null,
+      "allowedEfforts": [],
+      "neverLaunch": false,
+      "label": "agy",
+      "description": "Antigravity CLI (CLI default model)"
+    },
+    "claude": {
+      "cli": "claude",
+      "aliases": [
+        "claude",
+        "cc"
+      ],
+      "kind": "note_only",
+      "model": null,
+      "effort": null,
+      "allowedEfforts": [],
+      "neverLaunch": true,
+      "label": "claude (note only)",
+      "description": "Leave a note in the card for the user to copy manually"
+    }
+  },
+  "defaults": {
+    "codex": {
+      "commander": "codex",
+      "worker": "codex",
+      "subordinate": "codex",
+      "reviewer": "codex"
+    },
+    "agy": {
+      "commander": "agy",
+      "worker": "agy",
+      "subordinate": "agy",
+      "reviewer": "agy"
+    },
+    "claude": {
+      "commander": "claude",
+      "worker": "claude",
+      "subordinate": "claude",
+      "reviewer": "claude"
+    }
+  }
+}

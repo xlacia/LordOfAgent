@@ -1,0 +1,82 @@
+{
+  "schemaVersion": 1,
+  "paths": {
+    "python": null,
+    "node": null,
+    "codex": null,
+    "codexRuntimeModule": null,
+    "agy": null,
+    "agyIsolatedHome": null,
+    "claude": null,
+    "claudeHome": null,
+    "codexHome": null,
+    "agyHome": null
+  },
+  "agyIsolation": {
+    "enabled": false,
+    "syncJunctions": [],
+    "syncLoginFiles": false,
+    "pruneTopLevelFiles": false
+  },
+  "codex": {
+    "useProxyCheck": false,
+    "forbiddenModelPatterns": []
+  },
+  "terminal": {
+    "prelude": "",
+    "host": "vscode"
+  },
+  "taskDirMode": "state",
+  "handover": {
+    "autoYieldIdleTerminal": false
+  },
+  "capture": {
+    "scope": "managed",
+    "storePromptBodies": false,
+    "storeToolOutput": false,
+    "telemetry": false
+  },
+  "privacy": {
+    "readAccountUsageFiles": false,
+    "autoAgyUsageProbes": false
+  },
+  "pricing": {
+    "autoFetchLiteLLM": true
+  },
+  "retention": {
+    "taskLogDays": 30
+  },
+  "execution": {
+    "codex": {
+      "reviewer": {
+        "sandbox": "read-only",
+        "approval": "never"
+      },
+      "worker": {
+        "sandbox": "workspace-write",
+        "approval": "never"
+      },
+      "commander": {
+        "sandbox": "workspace-write",
+        "approval": "never"
+      }
+    },
+    "agy": {
+      "reviewer": {
+        "mode": "plan",
+        "skipPermissions": false,
+        "modeLabel": "CLI planning mode (no OS sandbox)"
+      },
+      "worker": {
+        "mode": "normal",
+        "skipPermissions": false
+      },
+      "commander": {
+        "mode": "normal",
+        "skipPermissions": false
+      },
+      "commanderDirective": null,
+      "hardRulePreamble": null
+    }
+  }
+}
