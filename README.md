@@ -24,6 +24,7 @@ Running several coding-agent CLIs at once usually means copying replies across t
 - **Staged turn sharing** passes recent turns from one conversation into another's next prompt as marked read-only context, without injecting raw keystrokes.
 - **Background delegation** runs detached Codex or `agy` workers and commanders (with optional `--isolate` workspace copies), tracks deadlines, and handles mid-run messages.
 - **Multi-party roundtables** run blind opening rounds, reciprocal critique, and versioned propositions that end in recorded consensus or explicit reservations.
+- **Near-zero context overhead**: LoA adds no system prompts, registers no MCP tool schemas, and returns empty hook output on normal turns (0 tokens injected). Extra text enters context only when you stage a hand-over (~150 chars of framing around your chosen turns) or opt in to the 4 skill templates (~400 tokens of index metadata total).
 
 Works with any subset of the supported CLIs, including a single installed CLI.
 
@@ -102,7 +103,6 @@ To package from source (`Node.js >= 22`), see [Build from Source](Docs/REFERENCE
 ## Accounts, Privacy, and Boundaries
 
 - **Official interfaces only**: LoA interacts with each CLI strictly through its terminals, hooks, session files, and official command line. It does not proxy or re-route model traffic and does not reuse or send login tokens.
-- **Never launches Claude Code automatically**: `claude` is `note_only` (`neverLaunch: true`) for background delegation; LoA only tracks Claude terminals you open yourself.
 - **Local-first storage**: config, state, runtimes, and task logs live outside git repositories under `%LOCALAPPDATA%\LordOfAgent\`. Fresh installs default to managed-only capture, `telemetry = false`, and no broad scans under CLI session homes.
 - **Minimal network surface**: outbound requests go only to your official CLIs and, when `pricing.autoFetchLiteLLM` is on, on-demand fetches of the public LiteLLM model price list.
 - **Independent project**: LordOfAgent is not affiliated with Anthropic, OpenAI, or Google.
@@ -111,9 +111,8 @@ Full policy matrix, exact read/storage paths, retention rules, and file-by-file 
 
 ## Limitations
 
-- **Public preview, Windows first**: macOS is experimental (interactive terminals, cards, hooks, staging, monitor, and cleanup work; background delegation, external terminal hosts, and macOS PID inspection are unsupported in `0.9.3`).
+- **Public preview, Windows first**: macOS is experimental (interactive terminals, cards, hooks, staging, monitor, and cleanup work; background delegation and macOS PID inspection are unsupported in `0.9.3`).
 - **Chinese UI**: sidebar, monitor, and settings labels are in Chinese; CLI commands, documentation, and logs are in English.
-- **VS Code integrated terminals only**: external Windows Terminal and iTerm2 launchers are unsupported in `0.9.3`.
 - **Same-user trust boundary**: `config/policy.json` guards Hub channels against accidental cross-agent escalation; because agents share your OS user account, use OS user isolation, containers, or VMs for untrusted code.
 
 ## Links & License

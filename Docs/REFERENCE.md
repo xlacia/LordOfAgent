@@ -79,7 +79,6 @@ npm run package
 
 - Every hub channel (`delegate`, `stage`, `task message/cancel/extend/release-held`, `hooks`, `config`, `policy`, `cleanup`, `skills`) is gated by `config/policy.json` (60-cell caller × target × action matrix).
 - Default fresh-install policy allows human users to launch, resume, and stage into all CLIs; allows agent callers (`claude`, `codex`, `agy`) to launch workers and resume only their own task tree (`owned_task_tree`) while denying `stage_into_interactive`; and hard-denies `unknown` callers everywhere.
-- `claude` is configured as `note_only` (`neverLaunch: true`) for background delegation — LoA never launches or sends prompts to Claude Code automatically.
 - Human UI actions use single-use loopback approval tokens bound to the SHA-256 digest of `(action, target, payload)`.
 - Security-relevant VS Code settings (`pythonPath`, `coreHubPath`, `stateDir`, `sourcePath`, `terminalPrelude`) use `application` scope and ignore workspace `.vscode/settings.json`.
 - **Trust boundary**: CLIs and agents run under the same OS user account, so LoA's policy engine prevents accidental cross-agent escalation over Hub channels — it is **not** an operating-system sandbox. Use OS user separation, containers, or VMs for untrusted code.
@@ -110,8 +109,7 @@ npm run package
 
 ## Limitations
 
-- **macOS is experimental**: Interactive VS Code terminals, cards, hooks, staging, monitor, and cleanup are platform-neutral, while background delegation (`hub delegate`), external terminal hosts (iTerm2), and macOS process-tree PID inspection are unsupported in 0.9.3.
-- **VS Code integrated terminals only**: Public 0.9.3 creates VS Code integrated terminals exclusively (external Windows Terminal and iTerm2 launchers were removed).
+- **macOS is experimental**: Interactive VS Code terminals, cards, hooks, staging, monitor, and cleanup are platform-neutral, while background delegation (`hub delegate`) and macOS process-tree PID inspection are unsupported in 0.9.3.
 - **Windows delegation prerequisites**: Background delegation uses Windows PowerShell (`powershell.exe`), and background Codex workers additionally require Node.js `>= 18`.
 - **Same-user trust model**: Policy enforcement governs Hub channels rather than isolating OS-level filesystem access between processes of the same user.
 - **Independent project**: LordOfAgent is not affiliated with Anthropic, OpenAI, or Google.

@@ -15,11 +15,11 @@ Security-relevant VS Code settings (`lordOfAgent.pythonPath`, `lordOfAgent.coreH
 | Component | Support Level | Notes |
 |---|---|---|
 | **Windows 10 / 11** | Primary (Public Preview) | Full support: VS Code integrated terminals, hooks, staging, background delegation (`--isolate`), conversation read, roundtable, usage, ownership-based cleanup. |
-| **macOS (darwin)** | **Experimental** | VS Code integrated terminals, cards, hooks, handoff, monitor, and cleanup stay platform-neutral. **Known limitations**: background delegation (`hub delegate`), external terminal hosts (iTerm2), and macOS process-tree PID inspection are unsupported in 0.9.3. |
+| **macOS (darwin)** | **Experimental** | VS Code integrated terminals, cards, hooks, handoff, monitor, and cleanup stay platform-neutral. **Known limitations**: background delegation (`hub delegate`) and macOS process-tree PID inspection are unsupported in 0.9.3. |
 | **VS Code** | `^1.90.0` | Tested on VS Code 1.90+ desktop. |
 | **Python** | **`>= 3.11` (required)** | Standard library only (zero third-party pip packages). Auto-discovery checks `py -3`, `py -0p`, `py -3.x`, and `PATH` candidates for Python `>= 3.11`. An explicitly configured invalid `lordOfAgent.pythonPath` is never silently replaced; update it in Settings to trigger runtime deployment automatically with no Reload Window. |
 | **Node.js** | `>= 18` (optional) | Required only for background Codex delegation (`invoke_codex.js`). Not needed for interactive-only workflows. |
-| **Terminal host** | VS Code integrated terminals only | Public 0.9.3 creates VS Code integrated terminals exclusively (external Windows Terminal and iTerm2 launch paths were removed). Historical external-terminal records remain readable until they end naturally. |
+| **Terminal host** | VS Code integrated terminals | Interactive sessions run inside VS Code integrated terminals. |
 | **Tested CLIs (0.9.3)** | Claude Code (`2.1.353.0`), Codex CLI (`codex-cli 0.179.0`), Antigravity (`agy 1.6.1`) | Use any subset — **a single installed CLI works out of the box**. Missing CLIs are greyed out and never silently rerouted. |
 
 ---
@@ -59,7 +59,7 @@ You do **not** need a source checkout to install or run LordOfAgent.
   - Pair with `agyIsolation` (below) to also isolate headless `agy` conversation history from your interactive `agy` home.
 - **Read-only conversation sharing (`hub conversation read` / `list`)**:
   - Agents and users can inspect recent or specific turns of another session inside the **same card** via `hub conversation list` and `hub conversation read` without waking, launching, or modifying the target CLI.
-  - Strictly read-only and card-scoped: sessions outside the caller's card are not exposed, and `claude` is never launched or messaged.
+  - Strictly read-only and card-scoped: sessions outside the caller's card are not exposed.
 - **Multi-party roundtable (`hub roundtable`)**:
   - Host-led, synchronous multi-agent deliberation with a blind opening round, identical canonical packets, reciprocal critique, versioned propositions, explicit issue tracking, quorum-gated experiments, and auditable termination.
   - **By-reference experiment results**: Experiment outputs stay in sealed files on disk and enter round packets by reference (result path, SHA-256 digest, and a short summary <= 600 chars) rather than pasting multi-kilobyte artifacts verbatim, while peer answers remain verbatim. Participants read the referenced file directly when needed.
@@ -86,7 +86,7 @@ Configuration files live in `%LOCALAPPDATA%\LordOfAgent\config\` (Windows) or `~
 | `claude`, `codex`, `agy` | `claude`, `codex`, `agy` | `allow` | `allow` (`owned_task_tree`) | `deny` |
 | `unknown` | any | `deny` | `deny` | `deny` |
 
-Note: `claude` has no background executor in LordOfAgent (`roster.json` marks it `note_only` / `neverLaunch: true`), so interactive staging from a human works out of the box while background `hub delegate --to claude` refuses launch unless configured as a passive `note_only` card memo.
+Note: background delegation currently ships executors for `codex` and `agy`; `claude` is supported for interactive terminals, staging, read-only conversation sharing, and roundtable hosting.
 
 ---
 
@@ -95,8 +95,7 @@ Note: `claude` has no background executor in LordOfAgent (`roster.json` marks it
 - **Policy & UI approval tokens**: LordOfAgent enforces `policy.json` on hub channels (`delegate`, `stage`, `task message`, `task cancel/extend/release-held`, `hooks`, `config`, `policy`, `cleanup`, `skills`) and re-checks staging provenance and policy at hook claim time. Human UI actions are authenticated with single-use tokens bound to a canonical SHA-256 digest of `(action, resolved destination, resources)`.
 - **Not an OS sandbox**: Because your CLIs and agents run under **the same OS user account**, any process with filesystem access under your user account can in principle read or modify local LordOfAgent files (`config/`, `state/`, `runtime/`). LordOfAgent's policy engine guards hub channels against accidental cross-agent escalation and misrouting — it is **not** an operating-system isolation boundary. Use OS accounts, containers, or VM/sandbox tooling when running untrusted code.
 - **Platform & runtime limitations**:
-  - **macOS is experimental**: background delegation (`hub delegate`), external terminal hosts, and macOS process-tree PID inspection are unsupported in 0.9.3.
-  - **VS Code integrated terminals only**: external terminal hosts (Windows Terminal, iTerm2) are not created by 0.9.3.
+  - **macOS is experimental**: background delegation (`hub delegate`) and macOS process-tree PID inspection are unsupported in 0.9.3.
   - **PowerShell background wrappers on Windows**: background delegation requires Windows PowerShell (`powershell.exe`) and, for Codex background workers, Node.js `>= 18`.
 
 ---
@@ -114,7 +113,6 @@ Note: `claude` has no background executor in LordOfAgent (`roster.json` marks it
   - **Account identity**: to keep quotas and staged context of different accounts apart, LoA reads the account name or id (never a token value) from the CLIs' own files: Codex `auth.json` (including the claims of its `id_token`), Claude `.claude.json` and `settings.json`, and agy `.gemini/google_accounts.json` and `.gemini/antigravity-cli/account.json`. The files are parsed locally, login tokens are neither used, copied nor sent, and `doctor` masks identities unless you pass `--full`.
   - When `privacy.readAccountUsageFiles = true`, LoA additionally enables budgeted filename lookup under Codex `sessions/` for managed tasks lacking a recorded path and reads the newest Codex rollout tail for quota snapshots.
   - `privacy.autoAgyUsageProbes` defaults to `false` (when off, neither background Monitor refreshes nor `invoke_agy` run `agy usage --json`; manual clicks on **刷新 agy 额度** still work).
-  - Existing pre-0.9 installs preserve their prior behaviour automatically on upgrade.
 - **Community model price lookup (`pricing.autoFetchLiteLLM`, default `true`)**:
   - **This is the only non-CLI outbound network call made by LordOfAgent.** All pricing calculations read local `config/pricing.json` (plus optional `config/litellm_pricing_cache.json`), and user-edited entries in `pricing.json` always win.
   - When enabled, LordOfAgent spawns a lease-guarded background refresh of the public LiteLLM model price catalogue (`raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json`) **only** when a model with recorded usage has no local price (with a 24-hour negative cache per unknown model) or when the local pricing table is older than 30 days while in use.

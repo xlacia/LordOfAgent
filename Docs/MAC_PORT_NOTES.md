@@ -51,7 +51,7 @@ This document describes the `darwin` platform scaffold implemented in `v0.8.1` a
 
 ## First Hour on a Real Mac (给 Mac 贡献者的第一小时)
 
-Run all commands in a clean test environment with `LORDOFAGENT_TEST_MODE=1` and isolated temp directories (`LORDOFAGENT_STATE_DIR`, `LORDOFAGENT_CONFIG_DIR`, `LORDOFAGENT_RUNTIME_DIR`). Never point tests at live user directories or real Claude Code.
+Run all commands in a clean test environment with `LORDOFAGENT_TEST_MODE=1` and isolated temp directories (`LORDOFAGENT_STATE_DIR`, `LORDOFAGENT_CONFIG_DIR`, `LORDOFAGENT_RUNTIME_DIR`). Never point tests at live user directories or live CLI sessions.
 
 | 顺序 | 操作步骤 | 期望看到 | 不符合时先查 |
 |---|---|---|---|
