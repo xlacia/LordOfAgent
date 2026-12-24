@@ -40,6 +40,7 @@ import {
   TerminalBackendKind,
   TerminalRecord,
 } from "./types";
+import { TITLE_POLL_MS, TitleActivityTracker } from "./titleActivity";
 import {
   CLI_VISUALS,
   findCardForMember,
@@ -273,6 +274,9 @@ export class TerminalManager implements vscode.Disposable {
   private coreCompatState: CoreCompatGateState;
 
   readonly onDidChangeActiveTarget = this.onActiveTargetChangedEmitter.event;
+  private readonly titleActivity = new TitleActivityTracker();
+  private readonly titleActivityEmitter = new vscode.EventEmitter<void>();
+  readonly onDidChangeTitleActivity = this.titleActivityEmitter.event;
   readonly onDidChangeTerminalState = this.onTerminalStateChangedEmitter.event;
 
   private getCoreCompatState(): CoreCompatGateState {
@@ -395,6 +399,17 @@ export class TerminalManager implements vscode.Disposable {
     );
     // Audit §10.1: Event-driven handovers (watcher + earliest-deadline timer);
     // keep only a low-frequency 60s missed-event recovery check instead of a 1.5s poll.
+    // VS Code has no title-change event; comparing a few in-memory strings costs nothing measurable.
+    const titleTimer = setInterval(() => {
+      const names = [...this.idToTerm].map(
+        ([id, term]) => [id, term.name ?? ""] as const
+      );
+      if (this.titleActivity.sample(names, Date.now())) {
+        this.titleActivityEmitter.fire();
+      }
+    }, TITLE_POLL_MS);
+    (titleTimer as { unref?: () => void }).unref?.();
+    this.disposables.push({ dispose: () => clearInterval(titleTimer) });
     const handoverRecoveryTimer = setInterval(
       () => void this.processHandovers(),
       60_000
@@ -1456,6 +1471,10 @@ export class TerminalManager implements vscode.Disposable {
     });
     this.trackingPromises.set(term, promise);
     return promise;
+  }
+
+  getBusyTermIds(): ReadonlySet<string> {
+    return this.titleActivity.getBusyTermIds();
   }
 
   private bindTerminalMapping(
@@ -6863,6 +6882,7 @@ export class TerminalManager implements vscode.Disposable {
     this.initialCompatTimerResolve?.();
     this.initialCompatTimerResolve = undefined;
     this.onActiveTargetChangedEmitter.dispose();
+    this.titleActivityEmitter.dispose();
     this.onTerminalStateChangedEmitter.dispose();
     for (const d of this.disposables) {
       d.dispose();

@@ -6,6 +6,7 @@ import { checkCodexHookTrust, HubClient } from "./hubClient";
 import { formatReceiptDocument } from "./notifications";
 import { recordPerfCounter } from "./perfCounters";
 import { getExtensionPlatform } from "./platform";
+import { buildScoreModel } from "./scoreModel";
 import { PreviewPanelManager } from "./previewPanel";
 import {
   LoaReadOnlyContentProvider,
@@ -20,6 +21,7 @@ import {
   RoundtableUiModel,
 } from "./roundtableViewModel";
 import { getCliIconUri, TerminalManager } from "./terminalManager";
+import { withTitleActivity } from "./titleActivity";
 import {
   BatchRecord,
   CardRecord,
@@ -40,6 +42,26 @@ import {
   TaskCancelResult,
 } from "./types";
 import { TaskUnreadStore } from "./unreadStore";
+import {
+  buildModernWebviewHtml,
+  buildSlimModernSidebarPayload,
+  isModernUiStyle,
+  normalizeScoreWindowHours,
+  normalizeUiStyle,
+  persistUiStyle,
+  resolveConfiguredUiStyle,
+  resolveInstrumentThresholds,
+  SCORE_WINDOW_MEMENTO_KEY,
+  ScoreWindowHours,
+  UiStyle,
+} from "./uiStyle";
+import {
+  fetchItemDetail,
+  handleCreateRoundtable,
+  handleDragStageTurn,
+  handleDragTaskHandoff,
+} from "./uiBridge";
+import { UsageSnapshotResult } from "./types";
 import {
   buildCardSidebarViewModel,
   buildDelegateResumeOptions,
@@ -278,6 +300,9 @@ export interface SidebarProviderOptions {
     taskOrWorkId: string,
     text: string
   ) => Promise<{ ok: boolean; cancelled?: boolean; message?: string } | void>;
+  uiStyle?: UiStyle;
+  onUiStyleChanged?: (style: UiStyle) => void;
+  onScoreWindowChanged?: (hours: ScoreWindowHours) => void;
 }
 
 export class SidebarProvider
@@ -378,7 +403,19 @@ export class SidebarProvider
     null;
   private dirtyWhileHidden = false;
   private promptRefreshTimer: ReturnType<typeof setTimeout> | null = null;
+  private scoreAsksRefreshTimer: ReturnType<typeof setTimeout> | null = null;
+  private readonly pendingCardCollapsed = new Map<
+    string,
+    { collapsed: boolean; seq: number }
+  >();
+  private cardCollapseSeq = 0;
+  private readonly cardCollapseChains = new Map<string, Promise<void>>();
   private visibilitySub: { dispose(): void } | null = null;
+  private uiStyle: UiStyle;
+  private scoreWindowHours: ScoreWindowHours = 8;
+  private modernStateVersion = 0;
+  private lastModernPayload: Record<string, unknown> | null = null;
+  private lastUsageSnapshot: UsageSnapshotResult | null = null;
 
   constructor(
     private readonly hubClient: HubClient,
@@ -387,6 +424,11 @@ export class SidebarProvider
     private readonly onStateChanged: () => Promise<void>,
     private readonly options?: SidebarProviderOptions
   ) {
+    this.uiStyle = resolveConfiguredUiStyle(options?.uiStyle);
+    const savedScoreWin = options?.memento?.get<unknown>(SCORE_WINDOW_MEMENTO_KEY);
+    if (savedScoreWin !== undefined) {
+      this.scoreWindowHours = normalizeScoreWindowHours(savedScoreWin);
+    }
     this.stagedConfirmPrompter =
       options?.confirmStagedPolicy ?? defaultStagedConfirmPrompter;
     this.taskCancelConfirmer =
@@ -1430,6 +1472,230 @@ export class SidebarProvider
     return this.lastBodyHtml;
   }
 
+  getUiStyle(): UiStyle {
+    return this.uiStyle;
+  }
+
+  getScoreWindowHours(): ScoreWindowHours {
+    return this.scoreWindowHours;
+  }
+
+  setScoreWindowHours(hours: ScoreWindowHours): void {
+    const next = normalizeScoreWindowHours(hours);
+    if (this.scoreWindowHours === next) {
+      return;
+    }
+    this.scoreWindowHours = next;
+    if (this.options?.memento) {
+      void Promise.resolve(
+        this.options.memento.update(SCORE_WINDOW_MEMENTO_KEY, next)
+      ).catch(() => undefined);
+    }
+    this.options?.onScoreWindowChanged?.(next);
+    if (this.view && isModernUiStyle(this.uiStyle) && !this.disposed) {
+      this.refresh(this.activeTargetKey);
+    }
+  }
+
+  async flushPendingCollapseWrites(): Promise<void> {
+    if (this.cardCollapseChains.size > 0) {
+      await Promise.allSettled(Array.from(this.cardCollapseChains.values()));
+    }
+  }
+
+  setUsageSnapshot(snapshot: UsageSnapshotResult | null): void {
+    this.lastUsageSnapshot = snapshot;
+    if (this.view && isModernUiStyle(this.uiStyle) && !this.disposed) {
+      this.refresh(this.activeTargetKey);
+    }
+  }
+
+  setUiStyle(style: UiStyle): void {
+    const next = normalizeUiStyle(style, this.uiStyle);
+    if (next === this.uiStyle) {
+      return;
+    }
+    const prevWasModern = isModernUiStyle(this.uiStyle);
+    const nextIsModern = isModernUiStyle(next);
+    this.uiStyle = next;
+    if (!this.view || this.disposed) {
+      this.htmlInitialized = false;
+      return;
+    }
+    if (prevWasModern && nextIsModern && this.htmlInitialized) {
+      // Instant zero-reload switch between score <-> merged preserving folds, drafts & scroll.
+      void this.view.webview.postMessage({ type: "setStyle", style: next });
+      return;
+    }
+    this.htmlInitialized = false;
+    this.lastBodyHtml = "";
+    this.refresh(this.activeTargetKey);
+  }
+
+  getLastModernPayload(): Record<string, unknown> | null {
+    return this.lastModernPayload;
+  }
+
+  private buildModernSidebarPayload(vm: CardSidebarViewModel): Record<string, unknown> {
+    this.modernStateVersion += 1;
+    const rawState = this.toDisplayState(
+      this.latestHubState ?? this.hubClient.readSnapshot().state
+    );
+    const roundtables = this.getRoundtableModelsForState(rawState);
+    const restartBannerText = this.coreRestartWarning
+      ? formatCoreRestartWarningMessage(
+          this.coreRestartWarning,
+          this.coreRestartExtensionVersion,
+          this.coreRestartCoreVersion
+        )
+      : "";
+    const delegateRoster = this.openForm
+      ? this.getRosterForForm(this.openForm.mode, this.getEffectiveRoster())
+      : this.getEffectiveRoster();
+    const openFormCard = this.openForm
+      ? rawState.cards.find((c) => c.card_id === this.openForm!.cardId)
+      : undefined;
+    const openFormEntry = this.openForm
+      ? delegateRoster.find((r) => r.canonical === this.openForm!.to)
+      : undefined;
+    const delegateResumeOptions =
+      this.openForm && openFormCard && openFormEntry && !isNoteTaskCli(openFormEntry.cli)
+        ? buildDelegateResumeOptions(
+            rawState,
+            openFormCard,
+            openFormEntry.cli as TaskCliKind
+          )
+        : [];
+    const quickSendPickerTargets = this.openQuickSendPicker
+      ? buildQuickSendPickerTargets(
+          rawState,
+          this.openQuickSendPicker.cardId,
+          this.openQuickSendPicker.sourceKey,
+          this.pinnedQuickSendTargets[
+            makeQuickSendPinKey(
+              this.openQuickSendPicker.cardId,
+              this.openQuickSendPicker.sourceKey
+            )
+          ] ?? null
+        )
+      : [];
+
+    const groupExpanded: Record<string, boolean> = {};
+    for (const [k, v] of this.roundtableGroupExpanded.entries()) {
+      groupExpanded[k] = v;
+    }
+    const tabs: Record<string, string> = {};
+    for (const [k, v] of this.roundtableTabs.entries()) {
+      tabs[k] = v;
+    }
+    const selectedParticipants: Record<string, string> = {};
+    for (const [k, v] of this.roundtableSelectedParticipant.entries()) {
+      selectedParticipants[k] = v;
+    }
+
+    const payload = buildSlimModernSidebarPayload({
+      version: this.modernStateVersion,
+      vm: vm as unknown as Record<string, unknown>,
+      rawState,
+      roundtables: roundtables as unknown as Record<string, unknown>[],
+      roundtableUi: {
+        groupExpanded,
+        expandedIds: Array.from(this.expandedRoundtables),
+        tabs,
+        selectedParticipants,
+      },
+      restartBannerText,
+      readiness: this.readiness,
+      installedClis: this.installedClis,
+      launchClis: resolveConfiguredLaunchClis(this.lastValidRoster),
+      supportsDelegation: getExtensionPlatform().supportsBackgroundDelegation(),
+      openDelegateForm: this.openForm,
+      delegateRoster,
+      delegateResumeOptions,
+      rosterUnavailable: this.rosterUnavailable,
+      openFollowUp: this.openFollowUp,
+      openSendToTask: this.openSendToTask,
+      openQuickSendPicker: this.openQuickSendPicker,
+      quickSendPickerTargets,
+      quickSendFeedback: this.quickSendFeedback,
+    });
+    const inspectMap = new Map<string, RoundtableInspectSuccessResult>();
+    for (const [rtId, cached] of this.roundtableInspectCache.entries()) {
+      inspectMap.set(rtId, cached.data);
+    }
+    const scheduleScoreAsksRefresh = (): void => {
+      if (this.disposed || this.scoreAsksRefreshTimer) {
+        return;
+      }
+      this.scoreAsksRefreshTimer = setTimeout(() => {
+        this.scoreAsksRefreshTimer = null;
+        if (!this.disposed && this.view) {
+          this.refresh(this.activeTargetKey);
+        }
+      }, 60);
+      (this.scoreAsksRefreshTimer as { unref?: () => void }).unref?.();
+    };
+    const useAsyncPrompt =
+      typeof this.hubClient.getLatestUserPromptCachedOrSchedule === "function";
+    const nowMs = Date.now();
+    const score = buildScoreModel({
+      state: rawState,
+      usageSnapshot: this.lastUsageSnapshot,
+      unreadTaskIds: this.unreadStore.getUnreadTaskIds(rawState),
+      roundtables,
+      roundtableInspectCache: inspectMap,
+      instrumentThresholds: resolveInstrumentThresholds(
+        this.lastUsageSnapshot,
+        rawState,
+        nowMs
+      ),
+      scoreWindowHours: this.scoreWindowHours,
+      nowMs,
+      fallbackCwd: this.getFallbackWorkspaceCwd(),
+      pendingCardCollapsed: this.pendingCardCollapsed,
+      pinnedQuickSendTargets: this.pinnedQuickSendTargets,
+      readLatestPrompt: (cli, tpath) =>
+        useAsyncPrompt
+          ? this.hubClient.getLatestUserPromptCachedOrSchedule(
+              cli,
+              tpath,
+              scheduleScoreAsksRefresh
+            )
+          : this.hubClient.readLatestUserPrompt(cli, tpath),
+      onAsksReady: scheduleScoreAsksRefresh,
+      roster: this.getEffectiveRoster(),
+      paused: rawState.paused,
+      restartBannerText,
+      readiness: this.readiness as unknown as Record<string, unknown>,
+      installedClis: this.installedClis,
+      launchClis: resolveConfiguredLaunchClis(this.lastValidRoster),
+      supportsDelegation: getExtensionPlatform().supportsBackgroundDelegation(),
+      openDelegateForm: this.openForm as unknown as Record<string, unknown> | null,
+      delegateRoster: delegateRoster as unknown as Array<Record<string, unknown>>,
+      delegateResumeOptions: delegateResumeOptions as unknown as Array<
+        Record<string, unknown>
+      >,
+      rosterUnavailable: this.rosterUnavailable,
+      openFollowUp: this.openFollowUp as unknown as Record<string, unknown> | null,
+      openSendToTask: this.openSendToTask as unknown as Record<string, unknown> | null,
+      openQuickSendPicker: this.openQuickSendPicker as unknown as Record<string, unknown> | null,
+      quickSendPickerTargets: quickSendPickerTargets as unknown as Array<
+        Record<string, unknown>
+      >,
+      quickSendFeedback: this.quickSendFeedback as unknown as Record<string, unknown> | null,
+      roundtableUi: {
+        groupExpanded,
+        expandedIds: Array.from(this.expandedRoundtables),
+        tabs,
+        selectedParticipants,
+      },
+    });
+    payload.score = score;
+    payload.scoreWindowHours = this.scoreWindowHours;
+    this.lastModernPayload = payload;
+    return payload;
+  }
+
   scrollToTop(): void {
     if (this.view) {
       void this.view.webview.postMessage({ type: "scrollToTop" });
@@ -1467,11 +1733,23 @@ export class SidebarProvider
     }
   }
 
+  private toDisplayState(state: HubState): HubState {
+    return withTitleActivity(state, this.terminalManager?.getBusyTermIds?.());
+  }
+
+  /** Redraw after a change that is not in the state file. */
+  refreshActivity(): void {
+    if (this.view) {
+      this.refresh(this.activeTargetKey);
+    }
+  }
+
   private buildCurrentViewModel(
     activeTargetKey: string | null = this.activeTargetKey
   ): CardSidebarViewModel {
-    const state = this.hubClient.readSnapshot().state;
-    this.latestHubState = state;
+    const hubState = this.hubClient.readSnapshot().state;
+    this.latestHubState = hubState;
+    const state = this.toDisplayState(hubState);
     const wsRoots = (vscode.workspace.workspaceFolders ?? []).map(
       (f) => f.uri.fsPath
     );
@@ -1513,7 +1791,7 @@ export class SidebarProvider
     };
     const useAsyncPrompt =
       typeof this.hubClient.getLatestUserPromptCachedOrSchedule === "function";
-    return buildCardSidebarViewModel(state, {
+    const vm = buildCardSidebarViewModel(state, {
       activeTargetKey,
       untrustedSessions: untrusted,
       unreadTaskIds: this.unreadStore.getUnreadTaskIds(state),
@@ -1532,6 +1810,15 @@ export class SidebarProvider
           : this.hubClient.readLatestUserPrompt(cli, tpath),
       readTranscriptMtimeMs: readCachedTranscriptMtimeMs,
     });
+    if (this.pendingCardCollapsed.size > 0) {
+      for (const card of vm.cards) {
+        const pend = this.pendingCardCollapsed.get(card.cardId);
+        if (pend) {
+          card.collapsed = pend.collapsed;
+        }
+      }
+    }
+    return vm;
   }
 
   refresh(activeTargetKey: string | null): void {
@@ -1554,6 +1841,33 @@ export class SidebarProvider
         return;
       }
       this.dirtyWhileHidden = false;
+      if (isModernUiStyle(this.uiStyle)) {
+        const payload = this.buildModernSidebarPayload(vm);
+        if (!this.htmlInitialized) {
+          this.htmlInitialized = true;
+          this.view.webview.html = buildModernWebviewHtml({
+            webview: this.view.webview,
+            extensionUri: this.getExtensionUri(),
+            surface: "sidebar",
+            style: this.uiStyle,
+            title: "LoA",
+            initialPayload: {
+              surface: "sidebar",
+              uiStyle: this.uiStyle,
+              payload,
+            },
+          });
+          recordPerfCounter("sidebarBodyPosts", 1);
+        } else {
+          void this.view.webview.postMessage({
+            type: "state",
+            uiStyle: this.uiStyle,
+            payload,
+          });
+          recordPerfCounter("sidebarBodyPosts", 1);
+        }
+        return;
+      }
       const bodyHtml = this.buildBodyHtml(this.view.webview, vm);
       recordPerfCounter("sidebarBodyBuilds", 1);
       if (!this.htmlInitialized) {
@@ -1747,11 +2061,45 @@ export class SidebarProvider
     return true;
   }
 
-  async newTerminalInCard(cardId: string): Promise<string | null> {
+  async newTerminalInCard(
+    cardId: string,
+    explicitCli?: CliKind
+  ): Promise<string | null> {
     const state = this.hubClient.readSnapshot().state;
     const card = state.cards.find((c) => c.card_id === cardId);
     if (!card) {
       return null;
+    }
+    if (explicitCli && isRecognisedCliKind(explicitCli)) {
+      const cliLabel = getCanonicalCliLabel(explicitCli);
+      if (this.installedClis && this.installedClis[explicitCli] === false) {
+        const picked = await vscode.window.showWarningMessage(
+          `未检测到 ${cliLabel} 可执行文件，请先安装或在「LordOfAgent 设置」中配置路径后再打开。`,
+          "打开设置"
+        );
+        if (picked === "打开设置") {
+          await this.options?.onOpenSettings?.({ section: "execution" });
+        }
+        return null;
+      }
+      const termId = await this.terminalManager.createHubTerminal(
+        explicitCli,
+        `${cliLabel} 会话`,
+        {
+          cardName: card.name,
+          cardId: card.card_id,
+          cwd: computeCardDefaultCwd(
+            state,
+            card,
+            this.getFallbackWorkspaceCwd()
+          ),
+        }
+      );
+      if (!termId) {
+        return null;
+      }
+      await this.onStateChanged();
+      return termId;
     }
     const termId = await this.terminalManager.createHubTerminalPrompt({
       cardName: card.name,
@@ -1971,7 +2319,7 @@ export class SidebarProvider
     return false;
   }
 
-  async openCardMenu(cardId: string): Promise<void> {
+  async openCardMenu(cardId: string, directAction?: string): Promise<void> {
     const state = this.hubClient.readSnapshot().state;
     const card = state.cards.find((c) => c.card_id === cardId);
     if (!card) {
@@ -1980,35 +2328,49 @@ export class SidebarProvider
     const ordered = [...state.cards].sort((a, b) => a.order - b.order);
     const idx = ordered.findIndex((c) => c.card_id === cardId);
 
-    const picks: Array<
-      vscode.QuickPickItem & {
-        action: "add" | "note" | "rename" | "up" | "down" | "delete";
-      }
-    > = [
-      { label: "添加对话…", action: "add" },
-      { label: card.note.trim() ? "编辑备注" : "添加备注", action: "note" },
-      { label: "重命名", action: "rename" },
-    ];
-    if (idx > 0) {
-      picks.push({ label: "上移", action: "up" });
-    }
-    if (idx >= 0 && idx < ordered.length - 1) {
-      picks.push({ label: "下移", action: "down" });
-    }
-    picks.push({
-      label: "删除卡片（对话保留）",
-      description: "保留所有对话、终端和未完成回执",
-      action: "delete",
-    });
+    type CardMenuAction = "add" | "note" | "rename" | "up" | "down" | "delete";
+    const allowedDirect = new Set<CardMenuAction>([
+      "add",
+      "note",
+      "rename",
+      "up",
+      "down",
+      "delete",
+    ]);
+    let chosenAction: CardMenuAction | null =
+      directAction && allowedDirect.has(directAction as CardMenuAction)
+        ? (directAction as CardMenuAction)
+        : null;
 
-    const chosen = await vscode.window.showQuickPick(picks, {
-      title: `卡片操作 · ${card.name}`,
-      placeHolder: "选择操作",
-    });
-    if (!chosen) {
-      return;
+    if (!chosenAction) {
+      const picks: Array<vscode.QuickPickItem & { action: CardMenuAction }> = [
+        { label: "添加对话…", action: "add" },
+        { label: card.note.trim() ? "编辑备注" : "添加备注", action: "note" },
+        { label: "重命名", action: "rename" },
+      ];
+      if (idx > 0) {
+        picks.push({ label: "上移", action: "up" });
+      }
+      if (idx >= 0 && idx < ordered.length - 1) {
+        picks.push({ label: "下移", action: "down" });
+      }
+      picks.push({
+        label: "删除卡片（对话保留）",
+        description: "保留所有对话、终端和未完成回执",
+        action: "delete",
+      });
+
+      const chosen = await vscode.window.showQuickPick(picks, {
+        title: `卡片操作 · ${card.name}`,
+        placeHolder: "选择操作",
+      });
+      if (!chosen) {
+        return;
+      }
+      chosenAction = chosen.action;
     }
-    switch (chosen.action) {
+
+    switch (chosenAction) {
       case "add":
         await this.addToCardPicker(cardId);
         break;
@@ -2032,7 +2394,11 @@ export class SidebarProvider
     }
   }
 
-  async openRowMenu(cardId: string, memberKey: string): Promise<void> {
+  async openRowMenu(
+    cardId: string,
+    memberKey: string,
+    directAction?: string
+  ): Promise<void> {
     const state = this.hubClient.readSnapshot().state;
     const card = state.cards.find((c) => c.card_id === cardId);
     if (!card) {
@@ -2050,37 +2416,51 @@ export class SidebarProvider
       : term?.label ?? memberKey;
     const isClosed = Boolean(sess?.closed || sess?.status === "closed");
 
-    const picks: Array<
-      vscode.QuickPickItem & {
-        action: "open" | "send" | "note" | "move" | "remove";
+    type RowMenuAction = "open" | "send" | "note" | "move" | "remove";
+    const allowedDirect = new Set<RowMenuAction>([
+      "open",
+      "send",
+      "note",
+      "move",
+      "remove",
+    ]);
+    let chosenAction: RowMenuAction | null =
+      directAction && allowedDirect.has(directAction as RowMenuAction)
+        ? (directAction as RowMenuAction)
+        : null;
+
+    if (!chosenAction) {
+      const picks: Array<vscode.QuickPickItem & { action: RowMenuAction }> = [
+        { label: "打开终端窗口", action: "open" },
+      ];
+
+      if (sess && sess.turn_count > 0) {
+        picks.push({ label: "挑内容发送…", action: "send" });
       }
-    > = [{ label: "打开终端窗口", action: "open" }];
+      if (sess) {
+        const hasSessNote =
+          typeof sess.note === "string" && sess.note.trim().length > 0;
+        picks.push({
+          label: hasSessNote ? "编辑备注" : "添加备注",
+          action: "note",
+        });
+      }
+      picks.push(
+        { label: "移到别的卡片…", action: "move" },
+        { label: "移出卡片", action: "remove" }
+      );
 
-    if (sess && sess.turn_count > 0) {
-      picks.push({ label: "挑内容发送…", action: "send" });
-    }
-    if (sess) {
-      const hasSessNote =
-        typeof sess.note === "string" && sess.note.trim().length > 0;
-      picks.push({
-        label: hasSessNote ? "编辑备注" : "添加备注",
-        action: "note",
+      const chosen = await vscode.window.showQuickPick(picks, {
+        title: label,
+        placeHolder: `卡片「${card.name}」成员操作`,
       });
-    }
-    picks.push(
-      { label: "移到别的卡片…", action: "move" },
-      { label: "移出卡片", action: "remove" }
-    );
-
-    const chosen = await vscode.window.showQuickPick(picks, {
-      title: label,
-      placeHolder: `卡片「${card.name}」成员操作`,
-    });
-    if (!chosen) {
-      return;
+      if (!chosen) {
+        return;
+      }
+      chosenAction = chosen.action;
     }
 
-    switch (chosen.action) {
+    switch (chosenAction) {
       case "open": {
         await this.openMember(memberKey);
         break;
@@ -2184,7 +2564,8 @@ export class SidebarProvider
 
   async openDelegateForm(
     cardId: string,
-    mode: "delegate" | "commander" = "delegate"
+    mode: "delegate" | "commander" = "delegate",
+    prefillBrief?: string
   ): Promise<DelegateFormState | null> {
     if (!getExtensionPlatform().supportsBackgroundDelegation()) {
       void vscode.window.showInformationMessage("macOS（实验性）暂不支持后台委派");
@@ -2207,7 +2588,7 @@ export class SidebarProvider
       cardId,
       mode,
       to: defaultTo,
-      briefText: "",
+      briefText: typeof prefillBrief === "string" ? prefillBrief : "",
       briefFile: "",
       cwd: defaultCwd,
       resumeValue: "",
@@ -3299,7 +3680,7 @@ export class SidebarProvider
     return true;
   }
 
-  async openTaskMenu(taskId: string): Promise<void> {
+  async openTaskMenu(taskId: string, directAction?: string): Promise<void> {
     if (!taskId) {
       return;
     }
@@ -3317,45 +3698,90 @@ export class SidebarProvider
       | "cancel"
       | "dismiss";
 
-    const inboxSummary = computeTaskInboxSummary(task);
-    const picks: Array<vscode.QuickPickItem & { action: TaskMenuAction }> = [];
-    if (isNoteTaskCli(task.cli) || (task.cli as string) === "claude") {
-      picks.push(
-        { label: "复制", action: "copy_note" },
-        { label: "移除", action: "dismiss" }
-      );
-    } else {
-      const isActive =
-        task.status === "queued" ||
-        task.status === "running" ||
-        task.status === "waiting_approval";
-      const hasSession = Boolean(task.session_key || task.native_session_id);
-      if (inboxSummary.canSendMessage) {
-        picks.push({
-          label: "发消息",
-          description: "发送给运行中任务（不注入终端按键）",
-          action: "send_message",
-        });
+    const cleanDirect = typeof directAction === "string" ? directAction.trim() : "";
+    if (cleanDirect) {
+      if (cleanDirect === "open") {
+        await this.openTask(task.task_id);
+        return;
       }
-      if (!isActive && hasSession) {
-        picks.push({ label: "接管", action: "take_over" });
+      if (cleanDirect === "markRead") {
+        await this.markTaskRead(task.task_id);
+        return;
       }
-      picks.push({ label: "追加要求", action: "follow_up" });
-      if (isActive) {
-        picks.push({ label: "停止", action: "cancel" });
+      if (cleanDirect === "permissions") {
+        const allTasksMap = new Map<string, TaskRecord>();
+        for (const t of Object.values(state.tasks ?? {})) {
+          if (t && t.task_id) {
+            allTasksMap.set(t.task_id, t);
+          }
+        }
+        const deepLink =
+          buildTaskPolicyDeniedDeepLink(task, allTasksMap, state.sessions) ?? {
+            section: "permissions",
+          };
+        await this.options?.onOpenSettings?.(deepLink);
+        return;
       }
-      picks.push({ label: "移除", action: "dismiss" });
     }
 
-    const chosen = await vscode.window.showQuickPick(picks, {
-      title: task.title || task.task_id,
-      placeHolder: "后台任务操作",
-    });
-    if (!chosen) {
-      return;
+    const aliasMap: Record<string, TaskMenuAction> = {
+      copy_note: "copy_note",
+      message: "send_message",
+      send_message: "send_message",
+      takeover: "take_over",
+      take_over: "take_over",
+      followup: "follow_up",
+      follow_up: "follow_up",
+      cancel: "cancel",
+      release: "dismiss",
+      dismiss: "dismiss",
+    };
+    let chosenAction: TaskMenuAction | null = cleanDirect
+      ? aliasMap[cleanDirect] ?? null
+      : null;
+
+    if (!chosenAction) {
+      const inboxSummary = computeTaskInboxSummary(task);
+      const picks: Array<vscode.QuickPickItem & { action: TaskMenuAction }> = [];
+      if (isNoteTaskCli(task.cli) || (task.cli as string) === "claude") {
+        picks.push(
+          { label: "复制", action: "copy_note" },
+          { label: "移除", action: "dismiss" }
+        );
+      } else {
+        const isActive =
+          task.status === "queued" ||
+          task.status === "running" ||
+          task.status === "waiting_approval";
+        const hasSession = Boolean(task.session_key || task.native_session_id);
+        if (inboxSummary.canSendMessage) {
+          picks.push({
+            label: "发消息",
+            description: "发送给运行中任务（不注入终端按键）",
+            action: "send_message",
+          });
+        }
+        if (!isActive && hasSession) {
+          picks.push({ label: "接管", action: "take_over" });
+        }
+        picks.push({ label: "追加要求", action: "follow_up" });
+        if (isActive) {
+          picks.push({ label: "停止", action: "cancel" });
+        }
+        picks.push({ label: "移除", action: "dismiss" });
+      }
+
+      const chosen = await vscode.window.showQuickPick(picks, {
+        title: task.title || task.task_id,
+        placeHolder: "后台任务操作",
+      });
+      if (!chosen) {
+        return;
+      }
+      chosenAction = chosen.action;
     }
 
-    switch (chosen.action) {
+    switch (chosenAction) {
       case "copy_note": {
         await this.copyTaskNote(task.task_id);
         break;
@@ -3620,10 +4046,102 @@ export class SidebarProvider
       case "toggleCollapse": {
         const cardId = String(msg.cardId ?? "");
         const collapsed = Boolean(msg.collapsed);
-        if (cardId) {
-          await this.hubClient.cardCollapsed(cardId, collapsed);
-          await this.onStateChanged();
+        if (!cardId) {
+          break;
         }
+        const clientFoldSeq =
+          typeof msg.foldSeq === "number" && Number.isFinite(msg.foldSeq)
+            ? msg.foldSeq
+            : undefined;
+        const snapCard = this.hubClient
+          .readSnapshot()
+          .state.cards.find((c) => c.card_id === cardId);
+        const prevCollapsed =
+          this.pendingCardCollapsed.get(cardId)?.collapsed ??
+          Boolean(snapCard?.collapsed);
+        const seq = ++this.cardCollapseSeq;
+        this.pendingCardCollapsed.set(cardId, { collapsed, seq });
+        this.refresh(this.activeTargetKey);
+
+        const prevChain =
+          this.cardCollapseChains.get(cardId) ?? Promise.resolve();
+        const nextChain = prevChain
+          .catch(() => undefined)
+          .then(async () => {
+            try {
+              const res = await this.hubClient.cardCollapsed(cardId, collapsed);
+              const latest = this.pendingCardCollapsed.get(cardId);
+              if (res && res.ok === false) {
+                if (latest && latest.seq === seq) {
+                  this.pendingCardCollapsed.delete(cardId);
+                  if (this.view && !this.disposed) {
+                    void this.view.webview.postMessage({
+                      type: "foldResult",
+                      foldKind: "card",
+                      cardId,
+                      collapsed: prevCollapsed,
+                      prevCollapsed,
+                      foldSeq: clientFoldSeq ?? seq,
+                      ok: false,
+                      message: res.message || "保存卡片折叠状态失败",
+                    });
+                    this.refresh(this.activeTargetKey);
+                  }
+                }
+                void vscode.window.showWarningMessage(
+                  `保存卡片折叠状态失败：${res.message || "未知错误"}`
+                );
+                return;
+              }
+              if (typeof this.hubClient.invalidateSnapshotCache === "function") {
+                this.hubClient.invalidateSnapshotCache();
+              }
+              if (latest && latest.seq === seq) {
+                this.pendingCardCollapsed.delete(cardId);
+                if (this.view && !this.disposed) {
+                  void this.view.webview.postMessage({
+                    type: "foldResult",
+                    foldKind: "card",
+                    cardId,
+                    collapsed,
+                    prevCollapsed,
+                    foldSeq: clientFoldSeq ?? seq,
+                    ok: true,
+                  });
+                }
+              }
+              if (!this.disposed) {
+                await this.onStateChanged();
+              }
+            } catch (err) {
+              const msgText = err instanceof Error ? err.message : String(err);
+              const latest = this.pendingCardCollapsed.get(cardId);
+              if (latest && latest.seq === seq) {
+                this.pendingCardCollapsed.delete(cardId);
+                if (this.view && !this.disposed) {
+                  void this.view.webview.postMessage({
+                    type: "foldResult",
+                    foldKind: "card",
+                    cardId,
+                    collapsed: prevCollapsed,
+                    prevCollapsed,
+                    foldSeq: clientFoldSeq ?? seq,
+                    ok: false,
+                    message: msgText,
+                  });
+                  this.refresh(this.activeTargetKey);
+                }
+              }
+              void vscode.window.showWarningMessage(
+                `保存卡片折叠状态失败：${msgText}`
+              );
+            } finally {
+              if (this.cardCollapseChains.get(cardId) === nextChain) {
+                this.cardCollapseChains.delete(cardId);
+              }
+            }
+          });
+        this.cardCollapseChains.set(cardId, nextChain);
         break;
       }
       case "addToCard": {
@@ -3642,8 +4160,14 @@ export class SidebarProvider
       }
       case "newTerminalInCard": {
         const cardId = String(msg.cardId ?? "");
+        const rawCli =
+          typeof msg.cli === "string" ? msg.cli.trim().toLowerCase() : "";
+        const explicitCli =
+          rawCli && isRecognisedCliKind(rawCli)
+            ? (rawCli as CliKind)
+            : undefined;
         if (cardId) {
-          await this.newTerminalInCard(cardId);
+          await this.newTerminalInCard(cardId, explicitCli);
         }
         break;
       }
@@ -3656,8 +4180,10 @@ export class SidebarProvider
       }
       case "cardMenu": {
         const cardId = String(msg.cardId ?? "");
+        const directAction =
+          typeof msg.action === "string" ? msg.action.trim() : undefined;
         if (cardId) {
-          await this.openCardMenu(cardId);
+          await this.openCardMenu(cardId, directAction);
         }
         break;
       }
@@ -3678,8 +4204,10 @@ export class SidebarProvider
       case "rowMenu": {
         const cardId = String(msg.cardId ?? "");
         const memberKey = String(msg.memberKey ?? "");
+        const directAction =
+          typeof msg.action === "string" ? msg.action.trim() : undefined;
         if (cardId && memberKey) {
-          await this.openRowMenu(cardId, memberKey);
+          await this.openRowMenu(cardId, memberKey, directAction);
         }
         break;
       }
@@ -3699,13 +4227,16 @@ export class SidebarProvider
         if (sessionKey) {
           const state = this.hubClient.readSnapshot().state;
           const sess = state.sessions[sessionKey];
-          if (!sess || sess.closed || sess.status === "closed") {
+          const livePendingReopen = resolveLivePendingReopenTerminal(state, sess);
+          if (
+            !sess ||
+            ((sess.closed || sess.status === "closed") && !livePendingReopen)
+          ) {
             // Closed row click never relaunches; explicit "打开" click triggers reopen (§6).
             break;
           }
           // Single click only focuses a live terminal; it never opens the bind picker (a picker on
           // the first click of a double-click led to a wrong manual binding, 2026-12-19).
-          const livePendingReopen = resolveLivePendingReopenTerminal(state, sess);
           if (
             (sess.binding_state === "locked" && sess.term_id) ||
             livePendingReopen !== null
@@ -4332,8 +4863,10 @@ export class SidebarProvider
         }
         const cardId = String(msg.cardId ?? "");
         const mode = msg.mode === "commander" ? "commander" : "delegate";
+        const prefillBrief =
+          typeof msg.prefillBrief === "string" ? msg.prefillBrief : undefined;
         if (cardId) {
-          await this.openDelegateForm(cardId, mode);
+          await this.openDelegateForm(cardId, mode, prefillBrief);
         }
         break;
       }
@@ -4436,6 +4969,12 @@ export class SidebarProvider
           break;
         }
         await this.submitDelegateForm(cardId, {
+          mode:
+            msg.mode === "commander"
+              ? "commander"
+              : msg.mode === "delegate"
+              ? "delegate"
+              : undefined,
           to: typeof msg.to === "string" ? msg.to : undefined,
           briefText:
             typeof msg.briefText === "string" ? msg.briefText : undefined,
@@ -4515,7 +5054,9 @@ export class SidebarProvider
         break;
       }
       case "taskMenu": {
-        await this.openTaskMenu(String(msg.taskId ?? ""));
+        const directAction =
+          typeof msg.action === "string" ? msg.action.trim() : undefined;
+        await this.openTaskMenu(String(msg.taskId ?? ""), directAction);
         break;
       }
       case "openTaskPermissions": {
@@ -4578,7 +5119,137 @@ export class SidebarProvider
         break;
       }
       case "openSettings": {
-        await this.options?.onOpenSettings?.({ section: "execution" });
+        await this.options?.onOpenSettings?.(
+          msg.deepLink && typeof msg.deepLink === "object"
+            ? (msg.deepLink as SettingsDeepLink)
+            : { section: "execution" }
+        );
+        break;
+      }
+      case "ready": {
+        if (this.view && isModernUiStyle(this.uiStyle) && !this.disposed) {
+          this.refresh(this.activeTargetKey);
+        }
+        break;
+      }
+      case "setTimelineWindow": {
+        this.setScoreWindowHours(normalizeScoreWindowHours(msg.hours));
+        break;
+      }
+      case "setUiStyle": {
+        const nextStyle = normalizeUiStyle(msg.style, this.uiStyle);
+        if (nextStyle === "score" || nextStyle === "merged") {
+          await persistUiStyle(nextStyle);
+          this.setUiStyle(nextStyle);
+          this.options?.onUiStyleChanged?.(nextStyle);
+        }
+        break;
+      }
+      case "fetchDetail": {
+        const snap = this.hubClient.readSnapshot().state;
+        const itemKind =
+          msg.itemKind === "task"
+            ? "task"
+            : msg.itemKind === "roundtable"
+            ? "roundtable"
+            : "conversation";
+        const rtId =
+          typeof msg.roundtableId === "string"
+            ? msg.roundtableId.trim()
+            : typeof msg.itemId === "string" && msg.itemId.startsWith("rt:")
+            ? msg.itemId.slice(3).trim()
+            : "";
+        if (itemKind === "roundtable" && rtId) {
+          const rt = snap.roundtables?.[rtId];
+          if (rt) {
+            this.ensureRoundtableInspectLoaded(rtId, Number(rt.revision ?? 0));
+          }
+        }
+        const res = await fetchItemDetail(this.hubClient, this.unreadStore, snap, {
+          itemKind,
+          itemId: String(msg.itemId ?? ""),
+          sessionKey: typeof msg.sessionKey === "string" ? msg.sessionKey : undefined,
+          taskId: typeof msg.taskId === "string" ? msg.taskId : undefined,
+          roundtableId: rtId || undefined,
+          markRead: Boolean(msg.markRead),
+        });
+        if (this.view && !this.disposed) {
+          void this.view.webview.postMessage(res);
+        }
+        if (itemKind === "conversation" && msg.markRead) {
+          if (typeof this.hubClient.invalidateSnapshotCache === "function") {
+            this.hubClient.invalidateSnapshotCache();
+          }
+          await this.onStateChanged();
+        } else if (itemKind === "task" && msg.markRead) {
+          this.refresh(this.activeTargetKey);
+          this.options?.onAfterTaskOpen?.();
+        }
+        break;
+      }
+      case "dragStageTurn": {
+        const snap = this.hubClient.readSnapshot().state;
+        const out = await handleDragStageTurn(this.hubClient, snap, {
+          sourceKey: String(msg.sourceKey ?? ""),
+          targetKey: String(msg.targetKey ?? ""),
+          replace: Boolean(msg.replace),
+          expectedBatchId:
+            typeof msg.expectedBatchId === "string" ? msg.expectedBatchId : undefined,
+          expectedRevision:
+            typeof msg.expectedRevision === "number" ? msg.expectedRevision : undefined,
+        });
+        if (this.view && !this.disposed) {
+          void this.view.webview.postMessage(out.message);
+        }
+        if (out.mutated) {
+          await this.onStateChanged();
+        }
+        break;
+      }
+      case "dragTaskHandoff": {
+        const snap = this.hubClient.readSnapshot().state;
+        const out = await handleDragTaskHandoff(this.hubClient, snap, {
+          taskId: String(msg.taskId ?? ""),
+          targetKey: String(msg.targetKey ?? ""),
+          text: String(msg.text ?? ""),
+          replace: Boolean(msg.replace),
+          expectedBatchId:
+            typeof msg.expectedBatchId === "string" ? msg.expectedBatchId : undefined,
+          expectedRevision:
+            typeof msg.expectedRevision === "number" ? msg.expectedRevision : undefined,
+        });
+        if (this.view && !this.disposed) {
+          void this.view.webview.postMessage(out.message);
+        }
+        if (out.mutated) {
+          await this.onStateChanged();
+        }
+        break;
+      }
+      case "copyText": {
+        const text = typeof msg.text === "string" ? msg.text : "";
+        if (text) {
+          await vscode.env.clipboard.writeText(text);
+          if (typeof msg.notice === "string" && msg.notice.trim()) {
+            void vscode.window.showInformationMessage(msg.notice.trim());
+          }
+        }
+        break;
+      }
+      case "createRoundtable": {
+        const snap = this.hubClient.readSnapshot().state;
+        const participants = Array.isArray(msg.participants)
+          ? msg.participants.map((p) => String(p))
+          : [];
+        const out = await handleCreateRoundtable(this.hubClient, snap, {
+          cardId: typeof msg.cardId === "string" ? msg.cardId : undefined,
+          title: String(msg.title ?? ""),
+          charterText: String(msg.charterText ?? ""),
+          participants,
+        });
+        if (out.ok) {
+          await this.onStateChanged();
+        }
         break;
       }
     }
@@ -5228,11 +5899,11 @@ export class SidebarProvider
     }
   ): StatusBadgeSpec {
     const runningKids = Math.max(0, Math.trunc(opts.runningChildrenCount ?? 0));
-    if (opts.waitingChildLabel || opts.workStatusWord === "等子任务") {
+    if (opts.waitingChildLabel || opts.workStatusWord === "调度中") {
       return getStatusBadgeSpec("waiting_child", {
         runningChildrenCount: Math.max(1, runningKids),
         fullLabelOverride:
-          opts.waitingChildLabel || `等子任务（${Math.max(1, runningKids)} 运行中）`,
+          opts.waitingChildLabel || `调度中（${Math.max(1, runningKids)} 运行中）`,
       });
     }
     switch (status) {
@@ -7104,6 +7775,10 @@ export class SidebarProvider
     if (this.promptRefreshTimer) {
       clearTimeout(this.promptRefreshTimer);
       this.promptRefreshTimer = null;
+    }
+    if (this.scoreAsksRefreshTimer) {
+      clearTimeout(this.scoreAsksRefreshTimer);
+      this.scoreAsksRefreshTimer = null;
     }
     this.visibilitySub?.dispose();
     this.visibilitySub = null;

@@ -1197,6 +1197,79 @@ def _is_task_ancestor_or_owner(
     return False
 
 
+def resolve_caller_session_and_term(
+    state: Mapping[str, Any],
+    env_map: Mapping[str, str],
+    caller_ident: CallerIdentity,
+) -> tuple[str | None, str | None]:
+    """Resolve verified caller terminal ID and bound session_key from Hub state/env (never card)."""
+    term_id = str(env_map.get("CLI_HUB_TERM_ID") or env_map.get("LORDOFAGENT_TERM_ID") or "").strip() or None
+    sess_key: str | None = None
+    if term_id:
+        terminals = state.get("terminals")
+        if isinstance(terminals, Mapping):
+            trec = terminals.get(term_id)
+            if isinstance(trec, Mapping):
+                sk = trec.get("session_key")
+                if isinstance(sk, str) and sk.strip():
+                    sess_key = sk.strip()
+    if sess_key is None and caller_ident.caller_task_id:
+        tasks = state.get("tasks")
+        if isinstance(tasks, Mapping):
+            trec = tasks.get(caller_ident.caller_task_id)
+            if isinstance(trec, Mapping):
+                sk = trec.get("session_key")
+                if isinstance(sk, str) and sk.strip():
+                    sess_key = sk.strip()
+    if sess_key is None and caller_ident.caller == "claude":
+        cc_sid = str(env_map.get("CLAUDE_CODE_SESSION_ID") or "").strip()
+        if cc_sid:
+            sess_key = f"claude:{cc_sid}"
+    return term_id, sess_key
+
+
+def _session_owns_task_tree(
+    state: Mapping[str, Any],
+    session_key: str | None,
+    target_task: Mapping[str, Any],
+    target_work: Mapping[str, Any] | None = None,
+) -> bool:
+    """Return True if the conversation dispatched target_task or one of its ancestor tasks."""
+    key = str(session_key or "").strip()
+    if not key:
+        return False
+    tasks_map = state.get("tasks") if isinstance(state.get("tasks"), Mapping) else {}
+    works_map = state.get("works") if isinstance(state.get("works"), Mapping) else {}
+    pending: list[tuple[Any, Any]] = [(target_task, target_work)]
+    seen: set[str] = set()
+    while pending:
+        task, work = pending.pop()
+        if not isinstance(task, Mapping):
+            continue
+        tid = str(task.get("task_id") or "")
+        if tid in seen:
+            continue
+        seen.add(tid)
+        if not isinstance(work, Mapping):
+            work = works_map.get(task.get("work_id"))
+        if str(task.get("parent_session_key") or "").strip() == key:
+            return True
+        parents = [task.get("parent_task_id"), task.get("spawned_in_round")]
+        for rec in (task, work):
+            if not isinstance(rec, Mapping):
+                continue
+            oref = rec.get("owner_ref")
+            if isinstance(oref, Mapping):
+                if oref.get("kind") == "session" and str(oref.get("session_key") or "").strip() == key:
+                    return True
+                if oref.get("kind") == "task":
+                    parents.append(oref.get("id"))
+        if isinstance(work, Mapping):
+            parents.append(work.get("spawned_in_round"))
+        pending.extend((tasks_map.get(pid), None) for pid in parents if isinstance(pid, str) and pid)
+    return False
+
+
 def _authorize_wrapper_lifecycle(
     state: Mapping[str, Any],
     task: Mapping[str, Any],
@@ -1388,6 +1461,18 @@ def _authorize_controller_lifecycle(
         state, ident.caller_task_id, task, work
     ):
         return ident, None
+    if not ident.caller_task_id:
+        # A conversation may manage the tasks it dispatched. Background tasks prove ownership by task
+        # id only: they inherit the terminal variables of the conversation that launched them.
+        _term, session_key = resolve_caller_session_and_term(
+            state, em if env is not None else os.environ, ident
+        )
+        if (
+            session_key
+            and session_key.split(":", 1)[0].lower() == ident.caller
+            and _session_owns_task_tree(state, session_key, task, work)
+        ):
+            return ident, None
     return ident, {
         "ok": False,
         "error": "lifecycle_unauthorized",

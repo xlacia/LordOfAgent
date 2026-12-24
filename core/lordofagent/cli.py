@@ -1090,7 +1090,7 @@ def _make_parser() -> argparse.ArgumentParser:
     del_brief_grp = p_del.add_mutually_exclusive_group(required=True)
     del_brief_grp.add_argument("--brief-file", default=None)
     del_brief_grp.add_argument("--brief-text", default=None)
-    p_del.add_argument("--role", choices=TASK_ROLES, default="worker")
+    p_del.add_argument("--role", choices=TASK_ROLES, default=None, help="Default: worker")
     p_del.add_argument("--cwd", default=None)
     p_del.add_argument("--card", default=None)
     del_thread_grp = p_del.add_mutually_exclusive_group()
@@ -2933,6 +2933,8 @@ def _dispatch(args: argparse.Namespace, store: StateStore | None, as_json: bool)
             del_kw["owner_session_key"] = args.owner_session_key
         if getattr(args, "isolate", False):
             del_kw["isolate"] = True
+        if args.role is not None:
+            del_kw["role_explicit"] = True
         rc, res = delegate_task(
             store,
             to=args.to,

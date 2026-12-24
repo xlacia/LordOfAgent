@@ -129,6 +129,7 @@ import {
   buildHooksApplyDigests,
   buildHooksRemoveDigests,
   buildRoundtableCommentDigests,
+  buildRoundtableCreateDigests,
   buildRoundtableDetachDigests,
   buildRoundtableExportDigests,
   buildRoundtableExtendDigests,
@@ -6495,6 +6496,71 @@ export class HubClient {
       roundtableId: cleanId,
       participant,
       taskId,
+    });
+    const authEnv = await this.mintUiAuthEnv({
+      action: dig.action,
+      target: dig.target,
+      destination: dig.destination,
+      contentDigest: dig.contentDigest,
+      resources: dig.resources,
+    });
+    return this.execJson<RoundtableMutationResult>(
+      args,
+      undefined,
+      undefined,
+      undefined,
+      authEnv
+    );
+  }
+
+  async roundtableCreate(opts: {
+    title: string;
+    charterText: string;
+    participants: readonly string[];
+    cardId?: string | null;
+    cwd?: string | null;
+    hostCli?: string | null;
+    hostSession?: string | null;
+    maxRounds?: number;
+  }): Promise<RoundtableMutationResult> {
+    const cleanTitle = String(opts.title ?? "").trim();
+    const charterText = String(opts.charterText ?? "");
+    const cleanParts = opts.participants
+      .map((p) => String(p ?? "").trim())
+      .filter((p) => p.length > 0);
+    const args = [
+      "roundtable",
+      "create",
+      "--title",
+      cleanTitle,
+      "--charter-text",
+      charterText,
+      "--participants",
+      cleanParts.join(","),
+    ];
+    if (opts.cardId && opts.cardId.trim()) {
+      args.push("--card", opts.cardId.trim());
+    }
+    if (opts.cwd && opts.cwd.trim()) {
+      args.push("--cwd", opts.cwd.trim());
+    }
+    if (opts.hostCli && opts.hostCli.trim()) {
+      args.push("--host-cli", opts.hostCli.trim());
+    }
+    if (opts.hostSession && opts.hostSession.trim()) {
+      args.push("--host-session", opts.hostSession.trim());
+    }
+    if (
+      typeof opts.maxRounds === "number" &&
+      Number.isFinite(opts.maxRounds) &&
+      opts.maxRounds >= 1
+    ) {
+      args.push("--max-rounds", String(Math.trunc(opts.maxRounds)));
+    }
+    const dig = buildRoundtableCreateDigests({
+      title: cleanTitle,
+      charterText,
+      reviewerCount: cleanParts.length,
     });
     const authEnv = await this.mintUiAuthEnv({
       action: dig.action,

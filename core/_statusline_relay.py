@@ -383,6 +383,24 @@ def _format_local_reset_clock(win, now_epoch):
     return f" ↻ {hhmm}"
 
 
+def _weekly_countdown(win, now_epoch):
+    """Use the API's reset instant, including when reusing a cached window."""
+    reset = _window_reset_epoch(win)
+    if reset is None or reset <= now_epoch:
+        return ""
+    seconds = reset - now_epoch
+    if seconds < 60:
+        return "剩<1m"
+    minutes = int(seconds // 60)
+    days, rest = divmod(minutes, 1440)
+    hours, minutes = divmod(rest, 60)
+    if days:
+        return f"剩{days}d{hours:02d}h{minutes:02d}m"
+    if hours:
+        return f"剩{hours}h{minutes:02d}m"
+    return f"剩{minutes}m"
+
+
 def _format_context_segment(parsed):
     ctx = parsed.get("context_window")
     if not isinstance(ctx, dict):
@@ -690,7 +708,7 @@ def _format_statusline_line(
 ):
     """Format the status line with progressive narrow-terminal degradation (COLUMNS - 4).
 
-    Degradation order: drop cost -> shorten model -> drop reset clocks; never drop a %.
+    Prefer the weekly countdown over absolute clocks. Always retain percentages.
     """
     model_full, model_short = _format_model_names(model_display, model_id)
 
@@ -701,10 +719,18 @@ def _format_statusline_line(
         five_clock = _format_local_reset_clock(five_hour, now_epoch)
 
     seven_pct = None
-    seven_clock = ""
-    if isinstance(seven_day, dict) and seven_day.get("used_percent") is not None:
-        seven_pct = f"7d {float(seven_day['used_percent']):.0f}%"
-        seven_clock = _format_local_reset_clock(seven_day, now_epoch)
+    seven_full = seven_compact = None
+    if isinstance(seven_day, dict):
+        remaining = _weekly_countdown(seven_day, now_epoch)
+        if seven_day.get("used_percent") is not None:
+            seven_pct = f"7d {float(seven_day['used_percent']):.0f}%"
+        elif remaining:
+            seven_pct = "7d --"
+        seven_full = seven_compact = seven_pct
+        if remaining:
+            clock = _format_local_reset_clock(seven_day, now_epoch)
+            seven_full = f"{seven_pct}{clock} ({remaining})"
+            seven_compact = f"{seven_pct} {remaining}"
 
     cost_seg = None
     if isinstance(cost_dict, dict) and cost_dict.get("total_cost_usd") is not None:
@@ -714,20 +740,17 @@ def _format_statusline_line(
         return " · ".join(p for p in parts if p)
 
     five_full = (five_pct + five_clock) if five_pct else None
-    seven_full = (seven_pct + seven_clock) if seven_pct else None
 
     candidates = [
-        # 0: Full line
         _join([model_full, ctx_seg, five_full, seven_full, cost_seg, cache_seg]),
-        # 1: Drop cost
         _join([model_full, ctx_seg, five_full, seven_full, cache_seg]),
-        # 2: Shorten model
-        _join([model_short, ctx_seg, five_full, seven_full, cache_seg]),
-        # 3: Drop reset clocks (keep all percentages!)
+        _join([model_full, ctx_seg, five_full, seven_compact, cache_seg]),
+        _join([model_short, ctx_seg, five_full, seven_compact, cache_seg]),
+        _join([model_short, ctx_seg, five_pct, seven_compact, cache_seg]),
+        _join([ctx_seg, five_pct, seven_compact, cache_seg]),
+        _join([ctx_seg, five_pct, seven_compact]),
         _join([model_short, ctx_seg, five_pct, seven_pct, cache_seg]),
-        # 4: Ultra-narrow: keep percentages + countdown (drop model)
         _join([ctx_seg, five_pct, seven_pct, cache_seg]),
-        # 5: Floor: never drop a percentage
         _join([ctx_seg, five_pct, seven_pct]),
     ]
 

@@ -11,7 +11,9 @@ import {
   renderRoundtableBlockHtml,
   RoundtableUiModel,
 } from "./roundtableViewModel";
+import { buildScoreModel } from "./scoreModel";
 import {
+  CliKind,
   HubState,
   RosterEntry,
   RoundtableInspectSuccessResult,
@@ -21,6 +23,31 @@ import {
   UsageSnapshotResult,
 } from "./types";
 import { TaskUnreadStore } from "./unreadStore";
+import {
+  buildCardTurns24hMap,
+  buildModernWebviewHtml,
+  buildSlimModernMonitorPayload,
+  buildTaskFamilyFacts,
+  extractCompactUsageBuckets,
+  isLiveReceiptBatch,
+  isModernUiStyle,
+  normalizeScoreWindowHours,
+  normalizeUiStyle,
+  resolveConfiguredUiStyle,
+  resolveInstrumentThresholds,
+  resolveSessionDisplayLabelFromState,
+  SCORE_WINDOW_MEMENTO_KEY,
+  ScoreWindowHours,
+  UiStyle,
+  persistUiStyle,
+} from "./uiStyle";
+import { withTitleActivity } from "./titleActivity";
+import {
+  fetchItemDetail,
+  handleCreateRoundtable,
+  handleDragStageTurn,
+  handleDragTaskHandoff,
+} from "./uiBridge";
 import {
   buildEffectiveWorksView,
   buildMonitorTimelineViewModel,
@@ -44,11 +71,13 @@ import {
   MonitorViewModel,
   resolveOwnershipNodeForTarget,
   resolveTreeNodeExpanded,
+  RunningBreakdown,
   sanitizeSecondaryModelDisplay,
   StatusBadgeSpec,
   taskTreeNodeKey,
   TimelineWindowHours,
   WorkRoundRowModel,
+  isLiveLoaInteractiveSession,
 } from "./viewModel";
 import { OwnershipModel } from "./types";
 
@@ -316,9 +345,25 @@ export function computeTimelineP95QuotaRate(
             if (!seg || seg.visualKind === "queued") {
               continue;
             }
-            const qph = seg.consumption?.quotaPctPerHour;
-            if (typeof qph === "number" && Number.isFinite(qph) && qph > 0) {
-              samples.push(qph);
+            const segHp = seg.heatProfile;
+            if (segHp && Array.isArray(segHp.buckets) && segHp.buckets.length > 0) {
+              const stepSec = Math.max(1, segHp.bucketStepSec || 300);
+              for (const b of segHp.buckets) {
+                if (!Array.isArray(b) || b.length < 2) {
+                  continue;
+                }
+                const wt = Number(b[1]);
+                const usd = typeof b[2] === "number" && Number.isFinite(b[2]) ? b[2] : null;
+                const qph = convertBucketToQuotaPctPerHour(wt, usd, stepSec, segHp);
+                if (typeof qph === "number" && Number.isFinite(qph) && qph > 0) {
+                  samples.push(qph);
+                }
+              }
+            } else {
+              const qph = seg.consumption?.quotaPctPerHour;
+              if (typeof qph === "number" && Number.isFinite(qph) && qph > 0) {
+                samples.push(qph);
+              }
             }
           }
         }
@@ -422,9 +467,23 @@ export function computeTimelineP95Rate(
             if (!seg || seg.visualKind === "queued") {
               continue;
             }
-            const wpm = seg.consumption?.weightedTokensPerMin;
-            if (typeof wpm === "number" && Number.isFinite(wpm) && wpm > 0) {
-              samples.push(wpm);
+            const segHp = seg.heatProfile;
+            if (segHp && Array.isArray(segHp.buckets) && segHp.buckets.length > 0) {
+              const stepMin = Math.max(1 / 60, (segHp.bucketStepSec || 300) / 60);
+              for (const b of segHp.buckets) {
+                if (!Array.isArray(b) || b.length < 2) {
+                  continue;
+                }
+                const wt = Number(b[1]);
+                if (Number.isFinite(wt) && wt > 0) {
+                  samples.push(wt / stepMin);
+                }
+              }
+            } else {
+              const wpm = seg.consumption?.weightedTokensPerMin;
+              if (typeof wpm === "number" && Number.isFinite(wpm) && wpm > 0) {
+                samples.push(wpm);
+              }
             }
           }
         }
@@ -559,6 +618,138 @@ function buildTopRoundedBarPath(
 ): string {
   const rr = Math.min(r, w / 2, h);
   return `M ${x.toFixed(1)} ${(y + h).toFixed(1)} L ${x.toFixed(1)} ${(y + rr).toFixed(1)} Q ${x.toFixed(1)} ${y.toFixed(1)} ${(x + rr).toFixed(1)} ${y.toFixed(1)} L ${(x + w - rr).toFixed(1)} ${y.toFixed(1)} Q ${(x + w).toFixed(1)} ${y.toFixed(1)} ${(x + w).toFixed(1)} ${(y + rr).toFixed(1)} L ${(x + w).toFixed(1)} ${(y + h).toFixed(1)} Z`;
+}
+
+function buildOverdueOverlayPathSvg(
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  rLeft: number,
+  rRight: number
+): string {
+  const safeW = Math.max(1.2, w);
+  const safeH = Math.max(1.2, h);
+  const rl = Math.max(0, Math.min(rLeft, safeW / 2, safeH / 2));
+  const rr = Math.max(0, Math.min(rRight, safeW / 2, safeH / 2));
+  const x2 = x + safeW;
+  const y2 = y + safeH;
+  return (
+    `M ${(x + rl).toFixed(1)} ${y.toFixed(1)} ` +
+    `L ${(x2 - rr).toFixed(1)} ${y.toFixed(1)} ` +
+    (rr > 0 ? `Q ${x2.toFixed(1)} ${y.toFixed(1)} ${x2.toFixed(1)} ${(y + rr).toFixed(1)} ` : "") +
+    `L ${x2.toFixed(1)} ${(y2 - rr).toFixed(1)} ` +
+    (rr > 0 ? `Q ${x2.toFixed(1)} ${y2.toFixed(1)} ${(x2 - rr).toFixed(1)} ${y2.toFixed(1)} ` : "") +
+    `L ${(x + rl).toFixed(1)} ${y2.toFixed(1)} ` +
+    (rl > 0 ? `Q ${x.toFixed(1)} ${y2.toFixed(1)} ${x.toFixed(1)} ${(y2 - rl).toFixed(1)} ` : "") +
+    `L ${x.toFixed(1)} ${(y + rl).toFixed(1)} ` +
+    (rl > 0 ? `Q ${x.toFixed(1)} ${y.toFixed(1)} ${(x + rl).toFixed(1)} ${y.toFixed(1)} ` : "") +
+    `Z`
+  );
+}
+
+function renderOverdueOverlaySvg(
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  rLeft: number,
+  rRight: number,
+  uid: string,
+  inset = 0.6
+): string {
+  const pad = Math.min(inset, Math.max(0, w / 4), Math.max(0, h / 4));
+  const ix = x + pad;
+  const iy = y + pad;
+  const iw = Math.max(1.2, w - pad * 2);
+  const ih = Math.max(1.2, h - pad * 2);
+  const d = buildOverdueOverlayPathSvg(
+    ix,
+    iy,
+    iw,
+    ih,
+    Math.max(0, rLeft - pad),
+    Math.max(0, rRight - pad)
+  );
+  return `<path class="tl-bar-overdue" d="${d}" fill="url(#${uid}_overdue_hatch)" stroke="var(--amber)" stroke-width="1.2" pointer-events="none"/>`;
+}
+
+function buildHeatGradientCssServer(
+  hp: MonitorTimelineHeatProfile,
+  clippedStartMs: number,
+  clippedEndMs: number,
+  unit: TimelineUnitMode,
+  p95Quota: number
+): string {
+  if (!hp || !Array.isArray(hp.buckets) || hp.buckets.length === 0) {
+    return "";
+  }
+  const spanMs = Math.max(1, clippedEndMs - clippedStartMs);
+  const stepSec = Math.max(1, hp.bucketStepSec || 300);
+  const stepMs = stepSec * 1000;
+  const pctByLvl: Record<number, number> = { 0: 8, 1: 24, 2: 44, 3: 64, 4: 82, 5: 96 };
+  const idleCol = "color-mix(in srgb,var(--c) 8%,var(--paper))";
+  const canUseQuota =
+    unit === "quota_pct_hr" &&
+    ((typeof hp.quotaPctPer1mWt === "number" && hp.quotaPctPer1mWt > 0) ||
+      (hp.quotaCalibrationUnit === "usd" &&
+        typeof hp.quotaKPerUnit === "number" &&
+        hp.quotaKPerUnit > 0));
+  const slices: Array<{ f0: number; f1: number; lvl: number }> = [];
+  for (const b of hp.buckets) {
+    if (!Array.isArray(b) || b.length < 2) {
+      continue;
+    }
+    const bStart = Number(b[0]) * 1000;
+    const bEnd = bStart + stepMs;
+    const f0 = Math.max(0, Math.min(1, (bStart - clippedStartMs) / spanMs));
+    const f1 = Math.max(f0, Math.min(1, (bEnd - clippedStartMs) / spanMs));
+    if (f1 <= f0) {
+      continue;
+    }
+    let lvl = b[3] !== null && b[3] !== undefined ? Number(b[3]) : 1;
+    if (canUseQuota) {
+      const qph = convertBucketToQuotaPctPerHour(
+        Number(b[1]) || 0,
+        typeof b[2] === "number" ? b[2] : null,
+        stepSec,
+        hp
+      );
+      const qlvl = quotaRateToHeatLevel(qph, p95Quota, false);
+      if (qlvl !== null) {
+        lvl = qlvl;
+      }
+    }
+    const last = slices.length > 0 ? slices[slices.length - 1] : null;
+    if (last && last.lvl === lvl && f0 <= last.f1 + 0.002) {
+      last.f1 = Math.max(last.f1, f1);
+    } else {
+      slices.push({ f0, f1, lvl });
+    }
+  }
+  if (slices.length === 0) {
+    return "";
+  }
+  const stops: string[] = [];
+  let cursorPct = 0;
+  for (const s of slices) {
+    const p0 = Math.round(s.f0 * 1000) / 10;
+    const p1 = Math.max(p0 + 0.1, Math.round(s.f1 * 1000) / 10);
+    if (p0 > cursorPct + 0.2) {
+      stops.push(`${idleCol} ${cursorPct}% ${p0}%`);
+    }
+    const mixPct = pctByLvl[s.lvl] ?? 24;
+    const col =
+      s.lvl >= 5
+        ? "color-mix(in srgb,var(--c) 96%,var(--fg))"
+        : `color-mix(in srgb,var(--c) ${mixPct}%,var(--paper))`;
+    stops.push(`${col} ${p0}% ${p1}%`);
+    cursorPct = p1;
+  }
+  if (cursorPct < 99.8) {
+    stops.push(`${idleCol} ${cursorPct}% 100%`);
+  }
+  return stops.length > 0 ? `;background:linear-gradient(to right,${stops.join(",")})` : "";
 }
 
 function renderGraphicEndBadgeSvg(
@@ -798,7 +989,7 @@ export function renderTimelineSegmentGraphicSvg(opts: {
   const peakBright = "color-mix(in srgb,var(--c) 44%,var(--tl-peak-target))";
   const peakGlow = "color-mix(in srgb,var(--c) 32%,var(--tl-peak-target))";
   const capTint = "color-mix(in srgb,var(--c) var(--tl-cap-tint-pct),var(--paper))";
-  const defs = `<defs><pattern id="${uid}_hatch" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(40)"><line x1="0" y1="0" x2="0" y2="6" stroke="var(--c)" stroke-opacity="0.34" stroke-width="1.7"/></pattern><linearGradient id="${uid}_grad" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" style="stop-color:var(--c);stop-opacity:0.92"/><stop offset="100%" style="stop-color:var(--c);stop-opacity:0.36"/></linearGradient><linearGradient id="${uid}_peakgrad" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" style="stop-color:${peakBright};stop-opacity:1"/><stop offset="38%" style="stop-color:var(--c);stop-opacity:0.96"/><stop offset="100%" style="stop-color:var(--c);stop-opacity:0.48"/></linearGradient></defs>`;
+  const defs = `<defs><pattern id="${uid}_hatch" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(40)"><line x1="0" y1="0" x2="0" y2="6" stroke="var(--c)" stroke-opacity="0.34" stroke-width="1.7"/></pattern><pattern id="${uid}_overdue_hatch" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(-45)"><line x1="0" y1="0" x2="0" y2="6" stroke="var(--amber)" stroke-opacity="0.82" stroke-width="1.8"/></pattern><linearGradient id="${uid}_grad" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" style="stop-color:var(--c);stop-opacity:0.92"/><stop offset="100%" style="stop-color:var(--c);stop-opacity:0.36"/></linearGradient><linearGradient id="${uid}_peakgrad" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" style="stop-color:${peakBright};stop-opacity:1"/><stop offset="38%" style="stop-color:var(--c);stop-opacity:0.96"/><stop offset="100%" style="stop-color:var(--c);stop-opacity:0.48"/></linearGradient></defs>`;
 
   const effRenderedW =
     typeof opts.renderedWidthPx === "number" && Number.isFinite(opts.renderedWidthPx)
@@ -813,7 +1004,7 @@ export function renderTimelineSegmentGraphicSvg(opts: {
 
   if (seg.isEndpoint) {
     const ovRing = seg.isOverdue
-      ? `<circle class="tl-bar-overdue is-endpoint" cx="10" cy="${badgeY.toFixed(1)}" r="8" fill="color-mix(in srgb,var(--amber) 24%,transparent)" stroke="var(--amber)" stroke-width="1"/>`
+      ? `<circle class="tl-bar-overdue is-endpoint" cx="10" cy="${badgeY.toFixed(1)}" r="8" fill="url(#${uid}_overdue_hatch)" stroke="var(--amber)" stroke-width="1.2"/>`
       : "";
     const badgeSvg = useShortCompletedBadge
       ? renderShortCompletedBadgeSvg({
@@ -846,7 +1037,16 @@ export function renderTimelineSegmentGraphicSvg(opts: {
     const ovXShort = ovStartShort * spanW;
     const ovWShort = Math.max(2, spanW - ovXShort);
     const ovShortSvg = seg.isOverdue
-      ? `<rect class="tl-bar-overdue" x="${ovXShort.toFixed(1)}" y="${(badgeY - 3.5).toFixed(1)}" width="${ovWShort.toFixed(1)}" height="7" rx="3.5" fill="var(--amber)" fill-opacity="0.32" stroke="var(--amber)" stroke-width="0.85" pointer-events="none"/>`
+      ? renderOverdueOverlaySvg(
+          ovXShort,
+          badgeY - 3.5,
+          ovWShort,
+          7,
+          ovStartShort <= 0.001 ? 3.5 : 0,
+          3.5,
+          uid,
+          0.5
+        )
       : "";
     const shortBadge = renderShortCompletedBadgeSvg({
       cx: spanW,
@@ -891,7 +1091,7 @@ export function renderTimelineSegmentGraphicSvg(opts: {
         const spineH = 3.2;
         const spineY = yMid - spineH / 2;
         const ovSvg = seg.isOverdue
-          ? `<rect class="tl-bar-overdue" x="${ovX.toFixed(1)}" y="${(yMid - 4).toFixed(1)}" width="${ovW.toFixed(1)}" height="8" rx="4" fill="var(--amber)" fill-opacity="0.34" stroke="var(--amber)" stroke-width="0.9" pointer-events="none"/>`
+          ? renderOverdueOverlaySvg(ovX, yMid - 4, ovW, 8, ovStart <= 0.001 ? 4 : 0, 4, uid)
           : "";
         return `<svg class="tl-seg-svg" data-bar-rate="zero" width="${spanW.toFixed(1)}" height="${H}" viewBox="0 0 ${spanW.toFixed(1)} ${H}" overflow="visible" aria-hidden="true">${defs}<rect class="tl-zero-spine" x="0" y="${spineY.toFixed(1)}" width="${spanW.toFixed(1)}" height="${spineH}" rx="1.6" fill="color-mix(in srgb,var(--c) 18%,var(--paper))" stroke="var(--c)" stroke-opacity="0.62" stroke-width="1"/>${ovSvg}${clippedMark}${endBadge}</svg>`;
       }
@@ -899,7 +1099,7 @@ export function renderTimelineSegmentGraphicSvg(opts: {
       const capY = 9;
       const floorY = capY + capH - 1.5;
       const ovSvg = seg.isOverdue
-        ? `<rect class="tl-bar-overdue" x="${ovX.toFixed(1)}" y="${capY}" width="${ovW.toFixed(1)}" height="${capH}" rx="5.5" fill="var(--amber)" fill-opacity="0.30" stroke="var(--amber)" stroke-width="0.9" pointer-events="none"/>`
+        ? renderOverdueOverlaySvg(ovX, capY, ovW, capH, ovStart <= 0.001 ? 5.5 : 0, 5.5, uid)
         : "";
       return `<svg class="tl-seg-svg" data-bar-rate="zero" width="${spanW.toFixed(1)}" height="${H}" viewBox="0 0 ${spanW.toFixed(1)} ${H}" overflow="visible" aria-hidden="true">${defs}<rect class="tl-zero-capsule" x="0" y="${capY}" width="${spanW.toFixed(1)}" height="${capH}" rx="5.5" fill="color-mix(in srgb,var(--c) 6%,var(--paper))" stroke="var(--c)" stroke-opacity="0.58" stroke-width="1.1"/><line class="tl-zero-floor" x1="3" y1="${floorY.toFixed(1)}" x2="${Math.max(3, spanW - 3).toFixed(1)}" y2="${floorY.toFixed(1)}" stroke="var(--c)" stroke-opacity="0.72" stroke-width="1.3" stroke-linecap="round"/>${ovSvg}${clippedMark}${endBadge}</svg>`;
     }
@@ -908,14 +1108,14 @@ export function renderTimelineSegmentGraphicSvg(opts: {
         const capH = 8;
         const capY = yMid - capH / 2;
         const ovSvg = seg.isOverdue
-          ? `<rect class="tl-bar-overdue" x="${ovX.toFixed(1)}" y="${capY.toFixed(1)}" width="${ovW.toFixed(1)}" height="${capH}" rx="4" fill="var(--amber)" fill-opacity="0.34" stroke="var(--amber)" stroke-width="0.9" pointer-events="none"/>`
+          ? renderOverdueOverlaySvg(ovX, capY, ovW, capH, ovStart <= 0.001 ? 4 : 0, 4, uid)
           : "";
         return `<svg class="tl-seg-svg" data-bar-rate="unknown" width="${spanW.toFixed(1)}" height="${H}" viewBox="0 0 ${spanW.toFixed(1)} ${H}" overflow="visible" aria-hidden="true">${defs}<rect x="0" y="${capY.toFixed(1)}" width="${spanW.toFixed(1)}" height="${capH}" rx="4" fill="transparent" stroke="var(--c)" stroke-opacity="0.68" stroke-width="1.1" stroke-dasharray="3.5 2.5"/>${ovSvg}${clippedMark}${endBadge}</svg>`;
       }
       const capH = 15;
       const capY = 9;
       const ovSvg = seg.isOverdue
-        ? `<rect class="tl-bar-overdue" x="${ovX.toFixed(1)}" y="${capY}" width="${ovW.toFixed(1)}" height="${capH}" rx="5.5" fill="var(--amber)" fill-opacity="0.30" stroke="var(--amber)" stroke-width="0.9" pointer-events="none"/>`
+        ? renderOverdueOverlaySvg(ovX, capY, ovW, capH, ovStart <= 0.001 ? 5.5 : 0, 5.5, uid)
         : "";
       return `<svg class="tl-seg-svg" data-bar-rate="unknown" width="${spanW.toFixed(1)}" height="${H}" viewBox="0 0 ${spanW.toFixed(1)} ${H}" overflow="visible" aria-hidden="true">${defs}<rect x="0" y="${capY}" width="${spanW.toFixed(1)}" height="${capH}" rx="5.5" fill="transparent" stroke="var(--c)" stroke-opacity="0.68" stroke-width="1.1" stroke-dasharray="3.5 2.5"/>${ovSvg}${clippedMark}${endBadge}</svg>`;
     }
@@ -928,7 +1128,7 @@ export function renderTimelineSegmentGraphicSvg(opts: {
       const rx = symH / 2;
       const strokeCol = mapped.isOver ? peakBright : "var(--c)";
       const ovSvg = seg.isOverdue
-        ? `<rect class="tl-bar-overdue" x="${ovX.toFixed(1)}" y="${sy.toFixed(1)}" width="${ovW.toFixed(1)}" height="${symH.toFixed(1)}" rx="${rx.toFixed(1)}" fill="var(--amber)" fill-opacity="0.34" stroke="var(--amber)" stroke-width="0.9" pointer-events="none"/>`
+        ? renderOverdueOverlaySvg(ovX, sy, ovW, symH, ovStart <= 0.001 ? rx : 0, rx, uid)
         : "";
       return `<svg class="tl-seg-svg" width="${spanW.toFixed(1)}" height="${H}" viewBox="0 0 ${spanW.toFixed(1)} ${H}" overflow="visible" aria-hidden="true">${defs}<rect x="0" y="${sy.toFixed(1)}" width="${spanW.toFixed(1)}" height="${symH.toFixed(1)}" rx="${rx.toFixed(1)}" fill="color-mix(in srgb,var(--c) 24%,var(--paper))" stroke="${strokeCol}" stroke-opacity="${mapped.isOver ? "0.95" : "0.68"}" stroke-width="1.1" stroke-dasharray="4 2.5"/><rect x="0" y="${sy.toFixed(1)}" width="${spanW.toFixed(1)}" height="${symH.toFixed(1)}" rx="${rx.toFixed(1)}" fill="url(#${uid}_hatch)" pointer-events="none"/>${ovSvg}${clippedMark}${endBadge}</svg>`;
     }
@@ -940,7 +1140,7 @@ export function renderTimelineSegmentGraphicSvg(opts: {
     const fillY = capY + capH - fillH;
     const topLineCol = mapped.isOver ? peakBright : "var(--c)";
     const ovSvg = seg.isOverdue
-      ? `<rect class="tl-bar-overdue" x="${ovX.toFixed(1)}" y="${capY}" width="${ovW.toFixed(1)}" height="${capH}" fill="var(--amber)" fill-opacity="0.32" pointer-events="none"/>`
+      ? renderOverdueOverlaySvg(ovX, capY, ovW, capH, ovStart <= 0.001 ? 5.5 : 0, 5.5, uid)
       : "";
     return `<svg class="tl-seg-svg" width="${spanW.toFixed(1)}" height="${H}" viewBox="0 0 ${spanW.toFixed(1)} ${H}" overflow="visible" aria-hidden="true">${defs}<clipPath id="${uid}_clip"><rect x="0" y="${capY}" width="${spanW.toFixed(1)}" height="${capH}" rx="5.5"/></clipPath><rect x="0" y="${capY}" width="${spanW.toFixed(1)}" height="${capH}" rx="5.5" fill="${capTint}" stroke="var(--c)" stroke-opacity="0.48" stroke-width="1" stroke-dasharray="3.5 2.2"/><g clip-path="url(#${uid}_clip)"><rect x="0" y="${fillY.toFixed(1)}" width="${spanW.toFixed(1)}" height="${fillH.toFixed(1)}" fill="color-mix(in srgb,var(--c) 34%,var(--paper))"/><rect x="0" y="${fillY.toFixed(1)}" width="${spanW.toFixed(1)}" height="${fillH.toFixed(1)}" fill="url(#${uid}_hatch)" pointer-events="none"/><line x1="0" y1="${fillY.toFixed(1)}" x2="${spanW.toFixed(1)}" y2="${fillY.toFixed(1)}" stroke="${topLineCol}" stroke-opacity="${mapped.isOver ? "1" : "0.88"}" stroke-width="${mapped.isOver ? "1.6" : "1.25"}" stroke-dasharray="4 2.5"/>${ovSvg}</g>${clippedMark}${endBadge}</svg>`;
   }
@@ -1020,7 +1220,7 @@ export function renderTimelineSegmentGraphicSvg(opts: {
       }
     }
     const ovSvg = seg.isOverdue
-      ? `<rect class="tl-bar-overdue" x="${ovX.toFixed(1)}" y="${(yMid - 5).toFixed(1)}" width="${ovW.toFixed(1)}" height="10" rx="4" fill="var(--amber)" fill-opacity="0.28" stroke="var(--amber)" stroke-width="0.9" pointer-events="none"/>`
+      ? renderOverdueOverlaySvg(ovX, yMid - 5, ovW, 10, ovStart <= 0.001 ? 4 : 0, 4, uid)
       : "";
     return `<svg class="tl-seg-svg" width="${spanW.toFixed(1)}" height="${H}" viewBox="0 0 ${spanW.toFixed(1)} ${H}" overflow="visible" aria-hidden="true">${defs}${body}${ovSvg}${clippedMark}${endBadge}</svg>`;
   }
@@ -1080,7 +1280,7 @@ export function renderTimelineSegmentGraphicSvg(opts: {
       )
       .join("");
     const ovSvg = seg.isOverdue
-      ? `<rect class="tl-bar-overdue" x="${ovX.toFixed(1)}" y="${capY}" width="${ovW.toFixed(1)}" height="${capH}" fill="var(--amber)" fill-opacity="0.30" pointer-events="none"/>`
+      ? renderOverdueOverlaySvg(ovX, capY, ovW, capH, ovStart <= 0.001 ? 5.5 : 0, 5.5, uid)
       : "";
     return `<svg class="tl-seg-svg" width="${spanW.toFixed(1)}" height="${H}" viewBox="0 0 ${spanW.toFixed(1)} ${H}" overflow="visible" aria-hidden="true">${defs}<clipPath id="${uid}_capclip"><rect x="0" y="${capY}" width="${spanW.toFixed(1)}" height="${capH}" rx="5.5"/></clipPath><clipPath id="${uid}_topclip"><rect x="0" y="0" width="${spanW.toFixed(1)}" height="${capY}"/></clipPath><rect x="0" y="${capY}" width="${spanW.toFixed(1)}" height="${capH}" rx="5.5" fill="${capTint}"/><g clip-path="url(#${uid}_capclip)"><path d="${areaD}" fill="url(#${uid}_grad)"/><path d="${topD}" fill="none" stroke="var(--c)" stroke-width="1.4" stroke-linecap="round"/>${ovSvg}</g><rect x="0" y="${capY}" width="${spanW.toFixed(1)}" height="${capH}" rx="5.5" fill="none" stroke="var(--c)" stroke-opacity="0.46" stroke-width="1"/><g clip-path="url(#${uid}_topclip)"><path d="${areaD}" fill="url(#${uid}_peakgrad)" fill-opacity="0.96"/><path d="${topD}" fill="none" stroke="${peakBright}" stroke-width="1.6" stroke-linecap="round"/></g>${hits}${clippedMark}${endBadge}</svg>`;
   }
@@ -1107,7 +1307,7 @@ export function renderTimelineSegmentGraphicSvg(opts: {
     }
   }
   const ovSvg = seg.isOverdue
-    ? `<rect class="tl-bar-overdue" x="${ovX.toFixed(1)}" y="${capY}" width="${ovW.toFixed(1)}" height="${capH}" fill="var(--amber)" fill-opacity="0.30" pointer-events="none"/>`
+    ? renderOverdueOverlaySvg(ovX, capY, ovW, capH, ovStart <= 0.001 ? 5.5 : 0, 5.5, uid)
     : "";
   return `<svg class="tl-seg-svg" width="${spanW.toFixed(1)}" height="${H}" viewBox="0 0 ${spanW.toFixed(1)} ${H}" overflow="visible" aria-hidden="true">${defs}<clipPath id="${uid}_capclip"><rect x="0" y="${capY}" width="${spanW.toFixed(1)}" height="${capH}" rx="5.5"/></clipPath><rect x="0" y="${capY}" width="${spanW.toFixed(1)}" height="${capH}" rx="5.5" fill="${capTint}"/><g clip-path="url(#${uid}_capclip)">${innerBars}${ovSvg}</g><rect x="0" y="${capY}" width="${spanW.toFixed(1)}" height="${capH}" rx="5.5" fill="none" stroke="var(--c)" stroke-opacity="0.46" stroke-width="1" pointer-events="none"/>${outerCrowns}${clippedMark}${endBadge}</svg>`;
 }
@@ -1187,6 +1387,7 @@ export interface MonitorWebviewRowPayload {
   nickname: string;
   cli?: string;
   cliLabel: string;
+  role?: string;
   model: string;
   title: string;
   status: TaskStatus;
@@ -1238,6 +1439,7 @@ export interface MonitorWebviewTreeNodePayload {
   nickname: string;
   cli?: string;
   cliLabel: string;
+  role?: string;
   model: string;
   title: string;
   status: string;
@@ -1304,6 +1506,7 @@ export interface MonitorWebviewCardGroupPayload {
   cardName: string;
   runningCount: number;
   queuedCount: number;
+  runningBreakdown?: RunningBreakdown;
   attentionCount: number;
   finishedCount: number;
   totalCount: number;
@@ -1317,6 +1520,7 @@ export interface MonitorWebviewStatePayload {
   attentionRows: MonitorWebviewRowPayload[];
   runningCount: number;
   queuedCount: number;
+  runningBreakdown?: RunningBreakdown;
   runningGroups: MonitorWebviewGroupPayload[];
   cardGroups: MonitorWebviewCardGroupPayload[];
   finishedCount: number;
@@ -1336,15 +1540,68 @@ export interface MonitorWebviewStatePayload {
   quota?: MonitorQuotaViewModel;
   roundtablesSignature?: string;
   roundtablesCount?: number;
+  roundtablesRunningCount?: number;
+  roundtablesAttentionCount?: number;
+  roundtablesSummaryText?: string;
+  roundtablesSummaryHtml?: string;
+  roundtablesCollapsed?: boolean;
+  roundtablesCollapsedOverride?: boolean | null;
   roundtablesHtml?: string;
   roundtables?: RoundtableUiModel[];
   roundtablesIncludedTaskIds?: string[];
   roundtablesIncludedWorkIds?: string[];
+  paused?: boolean;
+  nowMs?: number;
+  turns24hByCard?: Record<string, number | null>;
+  cardOrderById?: Record<string, number>;
+  cardsSnapshot?: Array<{
+    cardId: string;
+    cardName: string;
+    order: number;
+    conversations: Array<{
+      sessionKey: string;
+      cli: string;
+      title: string;
+      status: string;
+      isClosed: boolean;
+      isUnread?: boolean;
+      turnCount: number | null;
+      latestPromptPreview: string;
+      note: string;
+    }>;
+  }>;
+  sessionMetaByKey?: Record<
+    string,
+    {
+      turnCount: number | null;
+      latestPromptPreview: string;
+      note: string;
+      buckets?: Array<[number, number]>;
+      bucketStepSec?: number;
+    }
+  >;
+  stagedByTarget?: Record<string, Record<string, unknown>>;
+  receiptsByTarget?: Record<string, Record<string, unknown>>;
+  roster?: RosterEntry[];
+  supportsDelegation?: boolean;
+  roundtableUi?: {
+    expandedIds: string[];
+    tabs: Record<string, string>;
+    selectedParticipants: Record<string, string>;
+  };
 }
 
 export interface MonitorPanelManagerOptions {
   unreadStore?: TaskUnreadStore;
   memento?: vscode.Memento;
+  uiStyle?: UiStyle;
+  onUiStyleChanged?: (style: UiStyle) => void;
+  onScoreWindowChanged?: (hours: ScoreWindowHours) => void;
+  /** Terminals whose CLI is working right now, seen from the animated title. */
+  getBusyTermIds?: () => ReadonlySet<string>;
+  onUsageSnapshotUpdated?: (snapshot: UsageSnapshotResult | null) => void;
+  onStateMutated?: () => Promise<void> | void;
+  onForwardSidebarAction?: (msg: Record<string, unknown>) => Promise<void> | void;
   onOpenTask?: (taskId: string) => Promise<void>;
   onOpenSession?: (sessionKey: string) => Promise<void>;
   elapsedRefreshMs?: number;
@@ -1373,6 +1630,63 @@ export interface MonitorPanelManagerOptions {
 }
 
 export const DEFAULT_MONITOR_FOCUS_SETTLE_MS = 120;
+
+export function isRoundtableNeedingUser(rt: RoundtableUiModel): boolean {
+  if (rt.isTerminal) {
+    return false;
+  }
+  const st = String(rt.status ?? "").toLowerCase();
+  if (
+    st === "attention_required" ||
+    st === "recovery_required" ||
+    st === "waiting_approval" ||
+    st === "waiting_user"
+  ) {
+    return true;
+  }
+  return rt.participants.some(
+    (p) =>
+      !p.detached &&
+      (p.state === "waiting_approval" ||
+        p.state === "waiting_user" ||
+        p.state === "attention_required")
+  );
+}
+
+export function summarizeRoundtablesSection(items: readonly RoundtableUiModel[]): {
+  totalCount: number;
+  runningCount: number;
+  attentionCount: number;
+  summaryText: string;
+  summaryHtml: string;
+} {
+  const totalCount = items.length;
+  let runningCount = 0;
+  let attentionCount = 0;
+  for (const it of items) {
+    if (it.isTerminal) {
+      continue;
+    }
+    if (isRoundtableNeedingUser(it)) {
+      attentionCount += 1;
+    } else {
+      runningCount += 1;
+    }
+  }
+  const textParts: string[] = [];
+  const htmlParts: string[] = [];
+  if (runningCount > 0) {
+    textParts.push(`${runningCount} 进行中`);
+    htmlParts.push(`<span class="rt-sum-run">${runningCount} 进行中</span>`);
+  }
+  if (attentionCount > 0) {
+    textParts.push(`${attentionCount} 需处理`);
+    htmlParts.push(`<span class="rt-sum-attn">${attentionCount} 需处理</span>`);
+  }
+  const summaryText = textParts.length > 0 ? `（${textParts.join(" · ")}）` : "";
+  const summaryHtml = htmlParts.length > 0 ? `（${htmlParts.join(" · ")}）` : "";
+  return { totalCount, runningCount, attentionCount, summaryText, summaryHtml };
+}
 
 function statFileMtimeMs(
   filePath: string | null | undefined,
@@ -1528,6 +1842,8 @@ export class MonitorPanelManager
   private static readonly TREE_EXPAND_MEMENTO_KEY = "monitorTreeExpandV81";
   private static readonly QUOTA_COLLAPSED_MEMENTO_KEY =
     "monitorQuotaCollapsedV81";
+  public static readonly ROUNDTABLES_COLLAPSED_MEMENTO_KEY =
+    "monitorRoundtablesCollapsedV093";
   public static readonly TIMELINE_STYLE_MEMENTO_KEY = "monitorTimelineStyleV94";
   public static readonly TIMELINE_UNIT_MEMENTO_KEY = "monitorTimelineUnitV93";
   private static readonly DEFAULT_ELAPSED_REFRESH_MS = 15_000;
@@ -1542,6 +1858,7 @@ export class MonitorPanelManager
   private timelineStyle: TimelineStyleMode = "color";
   private timelineUnit: TimelineUnitMode = "wpm";
   private quotaCollapsed = false;
+  private roundtablesSectionCollapsedOverride: boolean | null = null;
   private lastUsageSnapshot: UsageSnapshotResult | null = null;
   private usageRetainedOnError = false;
   private usageErrorMessage: string | null = null;
@@ -1609,12 +1926,22 @@ export class MonitorPanelManager
   private readonly unreadStore: TaskUnreadStore;
   private readonly ownsUnreadStore: boolean;
   private unreadSub: { dispose(): void } | null = null;
+  private promptRefreshTimer: NodeJS.Timeout | null = null;
+  private scoreAsksRefreshTimer: NodeJS.Timeout | null = null;
+  private lastModernPayload: Record<string, unknown> | null = null;
+  private uiStyle: UiStyle;
+  private scoreWindowHours: ScoreWindowHours = 8;
 
   constructor(
     private readonly extensionUri: vscode.Uri,
     private readonly hubClient: HubClient,
     private readonly options?: MonitorPanelManagerOptions
   ) {
+    this.uiStyle = resolveConfiguredUiStyle(options?.uiStyle);
+    const savedScoreWin = options?.memento?.get<unknown>(SCORE_WINDOW_MEMENTO_KEY);
+    if (savedScoreWin !== undefined) {
+      this.scoreWindowHours = normalizeScoreWindowHours(savedScoreWin);
+    }
     if (options?.unreadStore) {
       this.unreadStore = options.unreadStore;
       this.ownsUnreadStore = false;
@@ -1649,6 +1976,12 @@ export class MonitorPanelManager
     );
     if (typeof savedQuotaCollapsed === "boolean") {
       this.quotaCollapsed = savedQuotaCollapsed;
+    }
+    const savedRoundtablesCollapsed = options?.memento?.get<boolean>(
+      MonitorPanelManager.ROUNDTABLES_COLLAPSED_MEMENTO_KEY
+    );
+    if (typeof savedRoundtablesCollapsed === "boolean") {
+      this.roundtablesSectionCollapsedOverride = savedRoundtablesCollapsed;
     }
     const savedTimelineStyle = options?.memento?.get<string>(
       MonitorPanelManager.TIMELINE_STYLE_MEMENTO_KEY
@@ -1688,6 +2021,21 @@ export class MonitorPanelManager
       this.options.memento.update(
         MonitorPanelManager.QUOTA_COLLAPSED_MEMENTO_KEY,
         this.quotaCollapsed
+      )
+    ).catch(() => undefined);
+  }
+
+  private persistRoundtablesCollapsedMemento(): void {
+    if (
+      !this.options?.memento ||
+      this.roundtablesSectionCollapsedOverride === null
+    ) {
+      return;
+    }
+    void Promise.resolve(
+      this.options.memento.update(
+        MonitorPanelManager.ROUNDTABLES_COLLAPSED_MEMENTO_KEY,
+        this.roundtablesSectionCollapsedOverride
       )
     ).catch(() => undefined);
   }
@@ -1768,8 +2116,85 @@ export class MonitorPanelManager
     this.refresh();
   }
 
+  /** Starts expanded while any roundtable is active/needs user; user's click wins and persists. */
+  isRoundtablesSectionCollapsed(items?: readonly RoundtableUiModel[]): boolean {
+    if (this.roundtablesSectionCollapsedOverride !== null) {
+      return this.roundtablesSectionCollapsedOverride;
+    }
+    const list = items ?? this.lastStatePayload?.roundtables ?? [];
+    return list.length > 0 && list.every((it) => it.isTerminal);
+  }
+
+  setRoundtablesSectionCollapsed(collapsed: boolean): void {
+    this.roundtablesSectionCollapsedOverride = Boolean(collapsed);
+    this.persistRoundtablesCollapsedMemento();
+    this.refresh();
+  }
+
   getLastUsageSnapshot(): UsageSnapshotResult | null {
     return this.lastUsageSnapshot;
+  }
+
+  getUiStyle(): UiStyle {
+    return this.uiStyle;
+  }
+
+  getScoreWindowHours(): ScoreWindowHours {
+    return this.scoreWindowHours;
+  }
+
+  setScoreWindowHours(hours: ScoreWindowHours): void {
+    const next = normalizeScoreWindowHours(hours);
+    if (this.scoreWindowHours === next) {
+      return;
+    }
+    this.scoreWindowHours = next;
+    if (this.options?.memento) {
+      void Promise.resolve(
+        this.options.memento.update(SCORE_WINDOW_MEMENTO_KEY, next)
+      ).catch(() => undefined);
+    }
+    this.options?.onScoreWindowChanged?.(next);
+    this.refresh();
+  }
+
+  getLastModernPayload(): Record<string, unknown> | null {
+    return this.lastModernPayload;
+  }
+
+  async flushPendingPromptRefreshes(): Promise<void> {
+    if (typeof this.hubClient.awaitPendingLatestPromptReads === "function") {
+      await this.hubClient.awaitPendingLatestPromptReads();
+      await new Promise<void>((resolve) => setImmediate(resolve));
+    }
+    if (this.promptRefreshTimer) {
+      clearTimeout(this.promptRefreshTimer);
+      this.promptRefreshTimer = null;
+      if (!this.disposed && this.panel) {
+        this.refresh();
+      }
+    }
+  }
+
+  setUiStyle(style: UiStyle): void {
+    const next = normalizeUiStyle(style, this.uiStyle);
+    if (next === this.uiStyle) {
+      return;
+    }
+    const prevWasModern = isModernUiStyle(this.uiStyle);
+    const nextIsModern = isModernUiStyle(next);
+    this.uiStyle = next;
+    if (!this.panel || this.disposed) {
+      this.htmlInitialized = false;
+      return;
+    }
+    if (prevWasModern && nextIsModern && this.htmlInitialized) {
+      // Instant zero-reload switch between score <-> merged preserving folds, drafts & scroll.
+      void this.panel.webview.postMessage({ type: "setStyle", style: next });
+      return;
+    }
+    this.htmlInitialized = false;
+    this.refresh();
   }
 
   async refreshUsage(opts?: { refreshAgy?: boolean }): Promise<void> {
@@ -1793,6 +2218,7 @@ export class MonitorPanelManager
           this.lastUsageSnapshot = res;
           this.usageRetainedOnError = false;
           this.usageErrorMessage = null;
+          this.options?.onUsageSnapshotUpdated?.(res);
         } else {
           if (this.lastUsageSnapshot) {
             this.usageRetainedOnError = true;
@@ -2267,6 +2693,10 @@ export class MonitorPanelManager
       if (typeof st.quotaCollapsed === "boolean") {
         this.quotaCollapsed = st.quotaCollapsed;
       }
+      if (typeof st.roundtablesCollapsed === "boolean") {
+        this.roundtablesSectionCollapsedOverride = st.roundtablesCollapsed;
+        this.persistRoundtablesCollapsedMemento();
+      }
       if (Array.isArray(st.collapsedTaskIds)) {
         this.collapsedTaskNodes.clear();
         for (const id of st.collapsedTaskIds) {
@@ -2374,11 +2804,11 @@ export class MonitorPanelManager
     }
   ): StatusBadgeSpec {
     const runningKids = Math.max(0, Math.trunc(opts.runningChildrenCount ?? 0));
-    if (opts.waitingChildLabel || opts.workStatusWord === "等子任务") {
+    if (opts.waitingChildLabel || opts.workStatusWord === "调度中") {
       return getStatusBadgeSpec("waiting_child", {
         runningChildrenCount: Math.max(1, runningKids),
         fullLabelOverride:
-          opts.waitingChildLabel || `等子任务（${Math.max(1, runningKids)} 运行中）`,
+          opts.waitingChildLabel || `调度中（${Math.max(1, runningKids)} 运行中）`,
       });
     }
     switch (status) {
@@ -2587,7 +3017,9 @@ export class MonitorPanelManager
       cardId: cardId ?? row.cardGroupId,
       cardName: cardName || row.cardName,
       nickname: cliName,
+      cli: row.cli,
       cliLabel: cliName,
+      role: row.role,
       model: sanitizeSecondaryModelDisplay(row.model),
       title: row.title,
       status: row.status,
@@ -2841,25 +3273,32 @@ export class MonitorPanelManager
     if (!timeline) {
       return timeline;
     }
-    if (isInitialHtml) {
+    if (isInitialHtml || !this.webviewReady) {
       this.sentMainProfileRevisions.clear();
     }
+    const canElide = !isInitialHtml && this.webviewReady;
     const nextSent = new Map<string, string>();
+    const compactHeatProfile = (
+      hp: MonitorTimelineHeatProfile | null | undefined
+    ): MonitorTimelineHeatProfile | null => {
+      if (!hp) {
+        return null;
+      }
+      const revKey = `${hp.sessionKey}|${timeline.windowHours}|${hp.profileRevision}`;
+      nextSent.set(hp.sessionKey, revKey);
+      if (
+        canElide &&
+        this.sentMainProfileRevisions.get(hp.sessionKey) === revKey
+      ) {
+        // Numeric buckets unchanged since last postMessage -> omit array, webview reuses cached profile
+        return { ...hp, buckets: [] };
+      }
+      return hp;
+    };
     const compactLanes = timeline.lanes.map((lane) => ({
       ...lane,
       rows: lane.rows.map((row) => {
-        let wireHeat = row.heatProfile ?? null;
-        if (wireHeat) {
-          const revKey = `${wireHeat.sessionKey}|${timeline.windowHours}|${wireHeat.profileRevision}`;
-          nextSent.set(wireHeat.sessionKey, revKey);
-          if (
-            !isInitialHtml &&
-            this.sentMainProfileRevisions.get(wireHeat.sessionKey) === revKey
-          ) {
-            // Numeric buckets unchanged since last postMessage -> omit array, webview reuses cached profile
-            wireHeat = { ...wireHeat, buckets: [] };
-          }
-        }
+        const wireHeat = compactHeatProfile(row.heatProfile);
         return {
           ...row,
           usage: null,
@@ -2867,6 +3306,7 @@ export class MonitorPanelManager
           segments: row.segments.map((seg) => ({
             ...seg,
             usage: null,
+            heatProfile: seg.heatProfile ? compactHeatProfile(seg.heatProfile) : undefined,
             consumption: seg.consumption
               ? ({
                   cli: seg.consumption.cli,
@@ -2888,8 +3328,10 @@ export class MonitorPanelManager
       }),
     }));
     this.sentMainProfileRevisions.clear();
-    for (const [k, v] of nextSent.entries()) {
-      this.sentMainProfileRevisions.set(k, v);
+    if (isInitialHtml || this.webviewReady) {
+      for (const [k, v] of nextSent.entries()) {
+        this.sentMainProfileRevisions.set(k, v);
+      }
     }
     return {
       ...timeline,
@@ -2947,6 +3389,12 @@ export class MonitorPanelManager
     signature: string;
     items: RoundtableUiModel[];
     html: string;
+    collapsed: boolean;
+    collapsedOverride: boolean | null;
+    runningCount: number;
+    attentionCount: number;
+    summaryText: string;
+    summaryHtml: string;
     includedTaskIds: string[];
     includedWorkIds: string[];
   } {
@@ -2993,10 +3441,18 @@ export class MonitorPanelManager
         })
       )
       .join("");
+    const collapsed = this.isRoundtablesSectionCollapsed(items);
+    const summary = summarizeRoundtablesSection(items);
     return {
       signature,
       items,
       html,
+      collapsed,
+      collapsedOverride: this.roundtablesSectionCollapsedOverride,
+      runningCount: summary.runningCount,
+      attentionCount: summary.attentionCount,
+      summaryText: summary.summaryText,
+      summaryHtml: summary.summaryHtml,
       includedTaskIds: Array.from(taskIds),
       includedWorkIds: Array.from(workIds),
     };
@@ -3015,6 +3471,201 @@ export class MonitorPanelManager
     this.pendingLocateTaskId = null;
     const rtState = vm.ownership.sourceState ?? this.hubClient.readSnapshot().state;
     const rtSec = this.buildRoundtablesPayloadSection(rtState);
+    const nowMs = this.options?.nowProvider ? this.options.nowProvider() : Date.now();
+    const turns24hByCard = buildCardTurns24hMap(rtState, this.lastUsageSnapshot);
+
+    const scheduleAsyncPromptRefresh = (): void => {
+      if (this.disposed || this.promptRefreshTimer) {
+        return;
+      }
+      this.promptRefreshTimer = setTimeout(() => {
+        this.promptRefreshTimer = null;
+        if (!this.disposed && this.panel) {
+          this.refresh();
+        }
+      }, 60);
+      (this.promptRefreshTimer as { unref?: () => void }).unref?.();
+    };
+    const useAsyncPrompt =
+      typeof this.hubClient.getLatestUserPromptCachedOrSchedule === "function";
+    const resolveRealLatestPrompt = (sess: {
+      cli?: string;
+      transcript_path?: string | null;
+      extra?: Record<string, unknown> | null;
+    }): string => {
+      const cli =
+        sess.cli === "codex" || sess.cli === "agy" ? sess.cli : "claude";
+      if (useAsyncPrompt && sess.transcript_path) {
+        const info = this.hubClient.getLatestUserPromptCachedOrSchedule(
+          cli,
+          sess.transcript_path,
+          scheduleAsyncPromptRefresh
+        );
+        if (info?.previewText) {
+          return info.previewText;
+        }
+      }
+      const extraPreview =
+        sess.extra && typeof sess.extra.latest_prompt_preview === "string"
+          ? sess.extra.latest_prompt_preview.trim()
+          : "";
+      return extraPreview;
+    };
+
+    const cardOrderById: Record<string, number> = {};
+    const cardsSnapshot: NonNullable<MonitorWebviewStatePayload["cardsSnapshot"]> = [];
+    const promptBySessionKey = new Map<string, string>();
+    for (const [sk, sess] of Object.entries(rtState.sessions ?? {})) {
+      if (!sess) continue;
+      promptBySessionKey.set(sk, resolveRealLatestPrompt(sess));
+    }
+    for (let i = 0; i < (rtState.cards ?? []).length; i++) {
+      const c = rtState.cards[i];
+      if (c && c.card_id) {
+        const ord = typeof c.order === "number" ? c.order : i;
+        cardOrderById[c.card_id] = ord;
+        const convs: NonNullable<MonitorWebviewStatePayload["cardsSnapshot"]>[number]["conversations"] = [];
+        for (const mKey of c.members ?? []) {
+          const sess = rtState.sessions?.[mKey];
+          if (!sess) continue;
+          convs.push({
+            sessionKey: sess.session_key,
+            cli: String(sess.cli || "claude"),
+            title: resolveSessionDisplayLabelFromState(rtState, sess.session_key),
+            status: sess.closed ? "closed" : String(sess.status || "idle"),
+            isClosed: Boolean(sess.closed || sess.status === "closed"),
+            isUnread:
+              !sess.closed &&
+              Boolean(sess.unseen_reply || sess.status === "your_turn") &&
+              isLiveLoaInteractiveSession(rtState, sess),
+            turnCount:
+              typeof sess.turn_count === "number" && Number.isFinite(sess.turn_count)
+                ? sess.turn_count
+                : null,
+            latestPromptPreview: promptBySessionKey.get(sess.session_key) ?? "",
+            note: String(sess.note || ""),
+          });
+        }
+        cardsSnapshot.push({
+          cardId: c.card_id,
+          cardName: String(c.name || c.card_id),
+          order: ord,
+          conversations: convs,
+        });
+      }
+    }
+    const snapMain =
+      this.lastUsageSnapshot && this.lastUsageSnapshot.ok
+        ? ((this.lastUsageSnapshot.main_sessions ?? {}) as unknown as Record<
+            string,
+            Record<string, unknown>
+          >)
+        : {};
+    const sessionMetaByKey: Record<
+      string,
+      {
+        turnCount: number | null;
+        latestPromptPreview: string;
+        note: string;
+        buckets?: Array<[number, number]>;
+        bucketStepSec?: number;
+      }
+    > = {};
+    for (const [sk, sess] of Object.entries(rtState.sessions ?? {})) {
+      if (!sess) continue;
+      const bInfo = extractCompactUsageBuckets(snapMain[sk]);
+      sessionMetaByKey[sk] = {
+        turnCount:
+          typeof sess.turn_count === "number" && Number.isFinite(sess.turn_count)
+            ? sess.turn_count
+            : null,
+        latestPromptPreview: promptBySessionKey.get(sk) ?? "",
+        note: String(sess.note ?? ""),
+        ...(bInfo.buckets.length > 0
+          ? { buckets: bInfo.buckets, bucketStepSec: bInfo.bucketStepSec }
+          : {}),
+      };
+    }
+    const stagedByTarget: Record<string, Record<string, unknown>> = {};
+    const receiptsByTarget: Record<string, Record<string, unknown>> = {};
+    for (const b of Object.values(rtState.batches ?? {})) {
+      if (!b || !b.target_key) continue;
+      const resolvedTarget = resolveSessionDisplayLabelFromState(
+        rtState,
+        b.target_key,
+        b.target_label
+      );
+      const entry = {
+        batchId: b.batch_id,
+        revision: b.revision ?? 1,
+        targetKey: b.target_key,
+        targetLabel: resolvedTarget,
+        status: b.status,
+        needsReconfirm: Boolean(b.needs_reconfirm),
+        combinedBudgetText: b.combined_budget?.summary_text ?? "",
+        canModify: b.status === "staged",
+        items: (b.items ?? []).map((it) => ({
+          itemId: it.item_id,
+          sourceKey: it.source_key,
+          sourceLabel: resolveSessionDisplayLabelFromState(
+            rtState,
+            it.source_key,
+            it.source_label
+          ),
+          turnsText: it.turns?.length ? `#${it.turns.join(",")}` : "",
+          modeLabel:
+            it.mode === "full_qa"
+              ? "问答全文"
+              : it.mode === "independent_review"
+              ? "独立审查"
+              : "只带索引",
+          canModify: b.status === "staged" && it.item_status === "staged",
+        })),
+      };
+      if (b.status === "staged") {
+        stagedByTarget[b.target_key] = entry;
+      } else if (isLiveReceiptBatch(b, rtState)) {
+        receiptsByTarget[b.target_key] = entry;
+      }
+    }
+    for (const pb of Object.values(rtState.pending_receipts ?? {})) {
+      if (!pb || !pb.target_key) continue;
+      if (!isLiveReceiptBatch(pb, rtState)) continue;
+      const resolvedTarget = resolveSessionDisplayLabelFromState(
+        rtState,
+        pb.target_key,
+        pb.target_label
+      );
+      const resolvedItems = (pb.items ?? []).map((it) => ({
+        itemId: it.item_id,
+        sourceKey: it.source_key,
+        sourceLabel: resolveSessionDisplayLabelFromState(
+          rtState,
+          it.source_key,
+          it.source_label
+        ),
+        turnsText: it.turns?.length ? `#${it.turns.join(",")}` : "",
+      }));
+      receiptsByTarget[pb.target_key] = {
+        batchId: pb.batch_id,
+        revision: pb.revision ?? 1,
+        targetKey: pb.target_key,
+        targetLabel: resolvedTarget,
+        status: pb.status,
+        attachedReceiptText:
+          resolvedItems.length > 0
+            ? `${resolvedItems[0].sourceLabel} ${resolvedItems[0].turnsText} → ${resolvedTarget}`.trim()
+            : resolvedTarget,
+        canViewReceipt: true,
+        canReverify: pb.status === "verifying" || pb.status === "unconfirmed",
+        canDismiss: pb.status === "verifying" || pb.status === "unconfirmed",
+        items: resolvedItems,
+      };
+    }
+    const rtTabs: Record<string, string> = {};
+    for (const [k, v] of this.roundtableTabs.entries()) rtTabs[k] = v;
+    const rtSel: Record<string, string> = {};
+    for (const [k, v] of this.roundtableSelectedParticipant.entries()) rtSel[k] = v;
 
     return {
       version: this.stateVersion,
@@ -3023,6 +3674,7 @@ export class MonitorPanelManager
       attentionRows: vm.attentionRows.map((r) => this.toRowPayload(r)),
       runningCount: vm.runningCount,
       queuedCount: vm.queuedCount,
+      runningBreakdown: vm.runningBreakdown,
       runningGroups: vm.runningGroups.map((g) => ({
         groupKey: g.cardId ?? "__unattached__",
         cardId: g.cardId,
@@ -3049,10 +3701,31 @@ export class MonitorPanelManager
       quota: vm.quota,
       roundtablesSignature: rtSec.signature,
       roundtablesCount: rtSec.items.length,
+      roundtablesRunningCount: rtSec.runningCount,
+      roundtablesAttentionCount: rtSec.attentionCount,
+      roundtablesSummaryText: rtSec.summaryText,
+      roundtablesSummaryHtml: rtSec.summaryHtml,
+      roundtablesCollapsed: rtSec.collapsed,
+      roundtablesCollapsedOverride: rtSec.collapsedOverride,
       roundtablesHtml: rtSec.html,
       roundtables: rtSec.items,
       roundtablesIncludedTaskIds: rtSec.includedTaskIds,
       roundtablesIncludedWorkIds: rtSec.includedWorkIds,
+      paused: Boolean(rtState.paused),
+      nowMs,
+      turns24hByCard,
+      cardOrderById,
+      cardsSnapshot,
+      sessionMetaByKey,
+      stagedByTarget,
+      receiptsByTarget,
+      roster: this.cachedRosterEntries,
+      supportsDelegation: getExtensionPlatform().supportsBackgroundDelegation(),
+      roundtableUi: {
+        expandedIds: Array.from(this.expandedRoundtables),
+        tabs: rtTabs,
+        selectedParticipants: rtSel,
+      },
     };
   }
 
@@ -3170,7 +3843,13 @@ export class MonitorPanelManager
       this.finishedExpanded ? 1 : 0,
       this.compactMode ? 1 : 0,
       this.timelineWindowHours,
+      this.scoreWindowHours,
       this.quotaCollapsed ? 1 : 0,
+      this.roundtablesSectionCollapsedOverride === null
+        ? "auto"
+        : this.roundtablesSectionCollapsedOverride
+        ? 1
+        : 0,
       ovParts.join(";"),
       trParts.join(";"),
       Array.from(this.expandedWorkRounds).join(";"),
@@ -3442,9 +4121,16 @@ export class MonitorPanelManager
     return built;
   }
 
+  private readDisplayState(): HubState {
+    return withTitleActivity(
+      this.hubClient.readSnapshot().state,
+      this.options?.getBusyTermIds?.()
+    );
+  }
+
   private materializeDeferredViewModel(): void {
     this.refreshDeferred = false;
-    const state = this.hubClient.readSnapshot().state;
+    const state = this.readDisplayState();
     const unreadTaskIds = this.unreadStore.getUnreadTaskIds(state);
     const nowMs = this.options?.nowProvider ? this.options.nowProvider() : Date.now();
     const ownershipKey = this.computeStateOwnershipKey(state, unreadTaskIds);
@@ -3550,13 +4236,94 @@ export class MonitorPanelManager
     const pulseTaskIds = this.computePulseTaskIds(vm, isInitialHtml);
     const payload = this.buildStatePayload(vm, pulseTaskIds, isInitialHtml);
     this.lastStatePayload = payload;
+    const modernPayload = isModernUiStyle(this.uiStyle)
+      ? buildSlimModernMonitorPayload(
+          payload as unknown as Record<string, unknown>,
+          buildTaskFamilyFacts(state)
+        )
+      : null;
+    if (modernPayload) {
+      const inspectMap = new Map<string, RoundtableInspectSuccessResult>();
+      for (const [rtId, cached] of this.roundtableInspectCache.entries()) {
+        inspectMap.set(rtId, cached.data);
+      }
+      const tabs: Record<string, string> = {};
+      for (const [k, v] of this.roundtableTabs.entries()) {
+        tabs[k] = v;
+      }
+      const selectedParticipants: Record<string, string> = {};
+      for (const [k, v] of this.roundtableSelectedParticipant.entries()) {
+        selectedParticipants[k] = v;
+      }
+      const scheduleScoreAsksRefresh = (): void => {
+        if (this.disposed || this.scoreAsksRefreshTimer) {
+          return;
+        }
+        this.scoreAsksRefreshTimer = setTimeout(() => {
+          this.scoreAsksRefreshTimer = null;
+          if (!this.disposed && this.panel) {
+            this.scheduleRefresh();
+          }
+        }, 60);
+        (this.scoreAsksRefreshTimer as { unref?: () => void }).unref?.();
+      };
+      const score = buildScoreModel({
+        state,
+        usageSnapshot: this.lastUsageSnapshot,
+        unreadTaskIds,
+        roundtables: payload.roundtables,
+        roundtableInspectCache: inspectMap,
+        instrumentThresholds: resolveInstrumentThresholds(
+          this.lastUsageSnapshot,
+          state,
+          nowMs
+        ),
+        scoreWindowHours: this.scoreWindowHours,
+        nowMs,
+        fallbackCwd: vscode.workspace.workspaceFolders?.[0]?.uri.fsPath || "",
+        taskLastWriteMsById,
+        onAsksReady: scheduleScoreAsksRefresh,
+        roster: this.cachedRosterEntries,
+        paused: Boolean(state.paused),
+        supportsDelegation: getExtensionPlatform().supportsBackgroundDelegation(),
+        roundtableUi: {
+          expandedIds: Array.from(this.expandedRoundtables),
+          tabs,
+          selectedParticipants,
+        },
+      });
+      modernPayload.score = score;
+      modernPayload.scoreWindowHours = this.scoreWindowHours;
+    }
+    this.lastModernPayload = modernPayload;
 
     if (isInitialHtml) {
       this.htmlInitialized = true;
-      this.panel.webview.html = this.buildDocumentHtml(
-        this.panel.webview,
-        payload
-      );
+      if (isModernUiStyle(this.uiStyle)) {
+        this.panel.webview.html = buildModernWebviewHtml({
+          webview: this.panel.webview,
+          extensionUri: this.extensionUri,
+          surface: "monitor",
+          style: this.uiStyle,
+          title: MonitorPanelManager.panelTitle,
+          initialPayload: {
+            surface: "monitor",
+            uiStyle: this.uiStyle,
+            payload: modernPayload,
+          },
+        });
+      } else {
+        this.panel.webview.html = this.buildDocumentHtml(
+          this.panel.webview,
+          payload
+        );
+      }
+    } else if (isModernUiStyle(this.uiStyle)) {
+      void this.panel.webview.postMessage({
+        type: "state",
+        uiStyle: this.uiStyle,
+        payload: modernPayload,
+      });
     } else {
       void this.panel.webview.postMessage({ type: "state", payload });
     }
@@ -3580,7 +4347,7 @@ export class MonitorPanelManager
       this.refreshDeferred = true;
       return;
     }
-    const state = preloaded?.state ?? this.hubClient.readSnapshot().state;
+    const state = preloaded?.state ?? this.readDisplayState();
     const unreadTaskIds =
       preloaded?.unreadTaskIds ?? this.unreadStore.getUnreadTaskIds(state);
     const ownershipKey =
@@ -3666,6 +4433,7 @@ export class MonitorPanelManager
         type: "elapsed",
         payload: {
           version: this.stateVersion,
+          nowMs,
           pulseTaskIds: [],
           timeline: wireTimeline,
           convElapsed,
@@ -3688,7 +4456,7 @@ export class MonitorPanelManager
     }
     this.refreshDeferred = false;
 
-    const state = this.hubClient.readSnapshot().state;
+    const state = this.readDisplayState();
     const unreadTaskIds = this.unreadStore.getUnreadTaskIds(state);
     const ownershipKey = this.computeStateOwnershipKey(state, unreadTaskIds);
     const presentationKey = this.computePresentationKey(state, ownershipKey);
@@ -3706,6 +4474,7 @@ export class MonitorPanelManager
     switch (type) {
       case "ready": {
         this.webviewReady = true;
+        this.sentMainProfileRevisions.clear();
         if (this.panel && !this.disposed) {
           this.refresh();
           this.ensureRosterLoaded(true);
@@ -3888,9 +4657,13 @@ export class MonitorPanelManager
       }
       case "setTimelineWindow": {
         const rawHours = Number(msg.hours ?? 6);
-        const next: TimelineWindowHours =
-          rawHours === 1 ? 1 : rawHours === 24 ? 24 : 6;
-        this.setTimelineWindowHours(next);
+        if (this.uiStyle === "score" || rawHours === 3 || rawHours === 8) {
+          this.setScoreWindowHours(normalizeScoreWindowHours(rawHours));
+        } else {
+          const next: TimelineWindowHours =
+            rawHours === 1 ? 1 : rawHours === 24 ? 24 : 6;
+          this.setTimelineWindowHours(next);
+        }
         break;
       }
       case "setTimelineStyle": {
@@ -4091,6 +4864,15 @@ export class MonitorPanelManager
         }
         break;
       }
+      case "roundtableSectionToggle":
+      case "toggleRoundtablesCollapsed": {
+        const next =
+          typeof msg.collapsed === "boolean"
+            ? msg.collapsed
+            : !this.isRoundtablesSectionCollapsed();
+        this.setRoundtablesSectionCollapsed(next);
+        break;
+      }
       case "roundtableToggle": {
         const rtId = String(msg.rtId ?? "").trim();
         if (rtId) {
@@ -4234,6 +5016,168 @@ export class MonitorPanelManager
           void vscode.window.showErrorMessage(`分离圆桌成员失败：${res.message}`);
         } else {
           this.roundtableInspectCache.delete(rtId);
+          this.refresh();
+        }
+        break;
+      }
+      case "setUiStyle": {
+        const nextStyle = normalizeUiStyle(msg.style, this.uiStyle);
+        if (nextStyle === "score" || nextStyle === "merged") {
+          await persistUiStyle(nextStyle);
+          this.setUiStyle(nextStyle);
+          this.options?.onUiStyleChanged?.(nextStyle);
+        }
+        break;
+      }
+      case "fetchDetail": {
+        const snap = this.hubClient.readSnapshot().state;
+        const itemKind =
+          msg.itemKind === "task"
+            ? "task"
+            : msg.itemKind === "roundtable"
+            ? "roundtable"
+            : "conversation";
+        const rtId =
+          typeof msg.roundtableId === "string"
+            ? msg.roundtableId.trim()
+            : typeof msg.itemId === "string" && msg.itemId.startsWith("rt:")
+            ? msg.itemId.slice(3).trim()
+            : "";
+        if (itemKind === "roundtable" && rtId) {
+          const rt = snap.roundtables?.[rtId];
+          if (rt) {
+            this.ensureRoundtableInspectLoaded(rtId, Number(rt.revision ?? 0));
+          }
+        }
+        const res = await fetchItemDetail(this.hubClient, this.unreadStore, snap, {
+          itemKind,
+          itemId: String(msg.itemId ?? ""),
+          sessionKey: typeof msg.sessionKey === "string" ? msg.sessionKey : undefined,
+          taskId: typeof msg.taskId === "string" ? msg.taskId : undefined,
+          roundtableId: rtId || undefined,
+          markRead: Boolean(msg.markRead),
+        });
+        if (this.panel && !this.disposed) {
+          void this.panel.webview.postMessage(res);
+        }
+        if (itemKind === "conversation" && msg.markRead) {
+          if (typeof this.hubClient.invalidateSnapshotCache === "function") {
+            this.hubClient.invalidateSnapshotCache();
+          }
+          await this.options?.onStateMutated?.();
+          this.refresh();
+        } else if (itemKind === "task" && msg.markRead) {
+          this.refresh();
+        }
+        break;
+      }
+      case "dragStageTurn": {
+        const snap = this.hubClient.readSnapshot().state;
+        const out = await handleDragStageTurn(this.hubClient, snap, {
+          sourceKey: String(msg.sourceKey ?? ""),
+          targetKey: String(msg.targetKey ?? ""),
+          replace: Boolean(msg.replace),
+          expectedBatchId:
+            typeof msg.expectedBatchId === "string" ? msg.expectedBatchId : undefined,
+          expectedRevision:
+            typeof msg.expectedRevision === "number" ? msg.expectedRevision : undefined,
+        });
+        if (this.panel && !this.disposed) {
+          void this.panel.webview.postMessage(out.message);
+        }
+        if (out.mutated) {
+          await this.options?.onStateMutated?.();
+          this.refresh();
+        }
+        break;
+      }
+      case "dragTaskHandoff": {
+        const snap = this.hubClient.readSnapshot().state;
+        const out = await handleDragTaskHandoff(this.hubClient, snap, {
+          taskId: String(msg.taskId ?? ""),
+          targetKey: String(msg.targetKey ?? ""),
+          text: String(msg.text ?? ""),
+          replace: Boolean(msg.replace),
+          expectedBatchId:
+            typeof msg.expectedBatchId === "string" ? msg.expectedBatchId : undefined,
+          expectedRevision:
+            typeof msg.expectedRevision === "number" ? msg.expectedRevision : undefined,
+        });
+        if (this.panel && !this.disposed) {
+          void this.panel.webview.postMessage(out.message);
+        }
+        if (out.mutated) {
+          await this.options?.onStateMutated?.();
+          this.refresh();
+        }
+        break;
+      }
+      case "copyText": {
+        const text = typeof msg.text === "string" ? msg.text : "";
+        if (text) {
+          await vscode.env.clipboard.writeText(text);
+          if (typeof msg.notice === "string" && msg.notice.trim()) {
+            void vscode.window.showInformationMessage(msg.notice.trim());
+          }
+        }
+        break;
+      }
+      case "createRoundtable": {
+        const snap = this.hubClient.readSnapshot().state;
+        const participants = Array.isArray(msg.participants)
+          ? msg.participants.map((p) => String(p))
+          : [];
+        const out = await handleCreateRoundtable(this.hubClient, snap, {
+          cardId: typeof msg.cardId === "string" ? msg.cardId : undefined,
+          title: String(msg.title ?? ""),
+          charterText: String(msg.charterText ?? ""),
+          participants,
+        });
+        if (out.ok) {
+          await this.options?.onStateMutated?.();
+          this.refresh();
+        }
+        break;
+      }
+      case "refreshUsage": {
+        await this.refreshUsage({ refreshAgy: false });
+        break;
+      }
+      case "openSidebar": {
+        await vscode.commands.executeCommand("lordOfAgent.openSidebar");
+        break;
+      }
+      case "togglePause": {
+        await vscode.commands.executeCommand("lordOfAgent.togglePause");
+        break;
+      }
+      case "reopenSession":
+      case "createCard":
+      case "addToCard":
+      case "addExistingToCard":
+      case "newTerminalInCard":
+      case "launchNewCli":
+      case "editCardNote":
+      case "cardMenu":
+      case "rowMenu":
+      case "taskMenu":
+      case "editSessionNote":
+      case "sendFromSource":
+      case "locateTerminal":
+      case "openTaskPermissions":
+      case "submitDelegateForm":
+      case "previewItem":
+      case "editItem":
+      case "unstageItem":
+      case "unstageBatch":
+      case "goToTarget":
+      case "reconfirmBatch":
+      case "viewReceipt":
+      case "copyReceipt":
+      case "reverifyReceipt":
+      case "dismissReceipt": {
+        if (this.options?.onForwardSidebarAction) {
+          await this.options.onForwardSidebarAction(msg);
           this.refresh();
         }
         break;
@@ -4677,29 +5621,9 @@ export class MonitorPanelManager
                       tooltip: row.tooltip,
                     },
                   ];
-            const heatGradStyle =
-              isConvRow && row.heatProfile && row.heatProfile.buckets.length > 0
-                ? (() => {
-                    const hp = row.heatProfile!;
-                    const spanMs = Math.max(1, row.clippedEndMs - row.clippedStartMs);
-                    const pctByLvl: Record<number, number> = { 0: 8, 1: 24, 2: 44, 3: 64, 4: 82, 5: 96 };
-                    const stops: string[] = [];
-                    for (const b of hp.buckets) {
-                      const bStart = b[0] * 1000;
-                      const bEnd = bStart + hp.bucketStepSec * 1000;
-                      const p0 = Math.max(0, Math.min(100, ((bStart - row.clippedStartMs) / spanMs) * 100));
-                      const p1 = Math.max(p0, Math.min(100, ((bEnd - row.clippedStartMs) / spanMs) * 100));
-                      const mixPct = b[3] !== null && b[3] !== undefined ? pctByLvl[b[3]] ?? 24 : 8;
-                      const col = `color-mix(in srgb,var(--c) ${mixPct}%,var(--paper))`;
-                      stops.push(`${col} ${p0.toFixed(1)}% ${p1.toFixed(1)}%`);
-                    }
-                    return stops.length > 0
-                      ? `;background:linear-gradient(to right,${stops.join(",")})`
-                      : "";
-                  })()
-                : "";
             const barsHtml = segs
               .map((seg) => {
+                const segHeat = seg.heatProfile ?? row.heatProfile ?? null;
                 const sEndIcon =
                   seg.visualKind === "failed"
                     ? "x"
@@ -4741,7 +5665,7 @@ export class MonitorPanelManager
                 } else if (isColorShortCompleted) {
                   const sShortRate = resolveSegmentEffectiveRateWpm(
                     seg,
-                    row.heatProfile ?? null
+                    segHeat
                   );
                   const sShortFill = computeShortBadgeRateFill(sShortRate, p95Wpm);
                   const sBadgeKind =
@@ -4783,19 +5707,43 @@ export class MonitorPanelManager
                 const sOverCls = seg.isOverdue ? " is-overdue" : "";
                 const sStallCls = seg.suspectedStall ? " is-stalled" : "";
                 const sCli = escapeHtml(seg.cli || row.cli || "unknown");
+                const isHeatBar = Boolean(
+                  seg.visualKind !== "queued" &&
+                    segHeat &&
+                    Array.isArray(segHeat.buckets) &&
+                    segHeat.buckets.length > 0
+                );
                 const segUseQuota =
                   unit === "quota_pct_hr" &&
                   typeof seg.consumption?.quotaPctPerHour === "number" &&
                   Number.isFinite(seg.consumption.quotaPctPerHour) &&
                   seg.consumption.quotaPctPerHour > 0;
-                const sRateLevel = segUseQuota
+                let sRateLevel = segUseQuota
                   ? quotaRateToHeatLevel(seg.consumption.quotaPctPerHour, p95Quota, false)
                   : seg.consumption?.level;
+                if ((sRateLevel === null || sRateLevel === undefined) && isHeatBar && segHeat) {
+                  let maxLvl = 1;
+                  for (const b of segHeat.buckets) {
+                    if (Array.isArray(b) && typeof b[3] === "number" && b[3] > maxLvl) {
+                      maxLvl = b[3];
+                    }
+                  }
+                  sRateLevel = maxLvl;
+                }
                 const sRateAttr =
                   sRateLevel !== null && sRateLevel !== undefined
                     ? String(sRateLevel)
                     : "unknown";
-                const isHeatBar = Boolean(isConvRow && row.heatProfile && row.heatProfile.buckets.length > 0);
+                const segHeatGradStyle =
+                  !isGraphicStyle && isHeatBar && segHeat
+                    ? buildHeatGradientCssServer(
+                        segHeat,
+                        seg.clippedStartMs,
+                        seg.clippedEndMs,
+                        unit,
+                        p95Quota
+                      )
+                    : "";
                 let sInner = "";
                 if (isGraphicStyle) {
                   const snapSpanW = seg.isEndpoint ? 20 : Math.max(8, Math.round(rawSnapW * 10) / 10);
@@ -4803,7 +5751,7 @@ export class MonitorPanelManager
                     style,
                     seg,
                     isConvRow,
-                    heatProfile: row.heatProfile ?? null,
+                    heatProfile: segHeat,
                     p95Wpm,
                     unit,
                     p95Quota,
@@ -4822,7 +5770,7 @@ export class MonitorPanelManager
                       }${isHeatBar ? " is-heat-strip" : ""}${sOverCls}${sStallCls}" style="height:${Math.max(
                         5,
                         13 - 3 * Math.min(row.depth, 3)
-                      )}px${isHeatBar ? heatGradStyle : ""}">${sOverOverlay}${sEndBadge}</span>`;
+                      )}px${isHeatBar ? segHeatGradStyle : ""}">${sOverOverlay}${sEndBadge}</span>`;
                 }
                 const sLeftPct = Math.round(seg.startFrac * 10000) / 100;
                 const sWidthPct = Math.round(seg.widthFrac * 10000) / 100;
@@ -4913,6 +5861,7 @@ export class MonitorPanelManager
       <span class="tl-leg-cli" data-cli="agy"><i></i>agy</span>
       <span class="tl-leg-sep" aria-hidden="true">|</span>
       ${rateLegendItem}
+      <span class="tl-leg-overdue" title="超出预计时长（琥珀斜纹与边框叠加于速率之上）"><b class="tl-sw ov"></b>超时</span>
       <span class="tl-leg-sep" aria-hidden="true">|</span>
       <span class="tl-leg-glyph">✓ 完成 <strong>${timeline.statusCounts.completed}</strong></span>
       <span class="tl-leg-glyph">✗ 失败 <strong>${timeline.statusCounts.failed}</strong></span>
@@ -5418,12 +6367,16 @@ export class MonitorPanelManager
     const rtSecSnap = this.buildRoundtablesPayloadSection(rtStateSnap);
     const roundtablesSection =
       rtSecSnap.items.length > 0
-        ? `<section id="roundtables" class="rt-section">
-      <div class="heading" id="roundtablesHeading">
+        ? `<section id="roundtables" class="rt-section${rtSecSnap.collapsed ? " is-collapsed" : ""}">
+      <div class="heading rt-group-hdr" id="roundtablesHeading" role="button" tabindex="0" data-act="roundtableSectionToggle" aria-expanded="${String(
+        !rtSecSnap.collapsed
+      )}" aria-controls="roundtablesList" title="${rtSecSnap.collapsed ? "展开" : "收起"}圆桌讨论">
+        <span class="rt-group-chev" id="roundtablesChevron" aria-hidden="true">${rtSecSnap.collapsed ? "▸" : "▾"}</span>
         <h2>圆桌讨论</h2>
         <span class="count" id="roundtablesCount">${rtSecSnap.items.length}</span>
+        <span class="rt-section-summary" id="roundtablesSummary"${rtSecSnap.summaryHtml ? "" : " hidden"}>${rtSecSnap.summaryHtml}</span>
       </div>
-      <div id="roundtablesList">${rtSecSnap.html}</div>
+      <div id="roundtablesList"${rtSecSnap.collapsed ? " hidden" : ""}>${rtSecSnap.html}</div>
     </section>`
         : "";
 
@@ -6681,6 +7634,17 @@ body.compact {
 .tl-sw.r4 { background: color-mix(in srgb, var(--cli-codex) 82%, var(--paper)); }
 .tl-sw.r5 { background: color-mix(in srgb, var(--cli-codex) 96%, var(--fg)); }
 .tl-sw.ru { background: transparent; border: 1px dashed var(--muted); margin-left: 2px; }
+.tl-sw.ov {
+  width: 12px;
+  height: 8px;
+  border-radius: 2px;
+  background: repeating-linear-gradient(
+    -45deg,
+    color-mix(in srgb, var(--amber) 78%, transparent) 0 2px,
+    transparent 2px 5px
+  );
+  border: 1px solid var(--amber);
+}
 .tl-legend strong {
   color: var(--fg);
   font-weight: 600;
@@ -6949,8 +7913,12 @@ body.compact {
   position: absolute;
   top: 0;
   bottom: 0;
-  background: linear-gradient(90deg, color-mix(in srgb, var(--amber) 72%, var(--paper)), var(--amber));
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--amber) 85%, transparent);
+  background: repeating-linear-gradient(
+    -45deg,
+    color-mix(in srgb, var(--amber) 78%, transparent) 0 2px,
+    transparent 2px 6px
+  );
+  box-shadow: inset 0 0 0 1.25px var(--amber);
   border-radius: 0 4px 4px 0;
   pointer-events: none;
   z-index: 1;
@@ -7359,6 +8327,26 @@ body.compact {
 }
 .perm-warn { color: var(--amber); font-weight: 500; }
 .rt-section { margin: 8px 0 12px; }
+.rt-section.is-collapsed { margin-bottom: 10px; }
+.rt-section.is-collapsed #roundtablesList { display: none; }
+.rt-group-hdr {
+  cursor: pointer;
+  user-select: none;
+  border-radius: 4px;
+  padding: 2px 5px;
+  margin-left: -5px;
+  gap: 6px;
+  flex-wrap: nowrap;
+  white-space: nowrap;
+  overflow: hidden;
+}
+.rt-group-hdr:hover { background: var(--hover); color: var(--fg); }
+.rt-group-hdr:focus-visible { outline: 1px solid var(--focus, var(--blue)); outline-offset: 1px; }
+.rt-group-chev { display: inline-block; width: 12px; flex: 0 0 auto; color: var(--muted); font-size: 12px; line-height: 1; }
+.rt-group-hdr:hover .rt-group-chev { color: var(--fg); }
+.rt-section-summary { font-size: 12px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.rt-sum-run { color: var(--blue); }
+.rt-sum-attn { color: var(--amber); font-weight: 500; }
 .rt-block { border: 1px solid var(--line); border-radius: 6px; padding: 8px 10px; margin-bottom: 8px; background: var(--paper); }
 .rt-block.is-terminal { opacity: 0.85; }
 .rt-hdr { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
@@ -7457,9 +8445,13 @@ body.compact {
   </section>
 
   <section id="roundtables" class="rt-section" hidden>
-    <div class="heading" id="roundtablesHeading">
+    <div class="heading rt-group-hdr" id="roundtablesHeading" role="button" tabindex="0"
+      data-act="roundtableSectionToggle" aria-expanded="true" aria-controls="roundtablesList"
+      title="收起圆桌讨论">
+      <span class="rt-group-chev" id="roundtablesChevron" aria-hidden="true">▾</span>
       <h2>圆桌讨论</h2>
       <span class="count" id="roundtablesCount">0</span>
+      <span class="rt-section-summary" id="roundtablesSummary" hidden></span>
     </div>
     <div id="roundtablesList"></div>
   </section>
@@ -7577,6 +8569,13 @@ body.compact {
   let currentQuotaCollapsed = Boolean(
     INITIAL_STATE && INITIAL_STATE.quota && INITIAL_STATE.quota.collapsed
   );
+  let currentRoundtablesCollapsed = Boolean(
+    INITIAL_STATE && INITIAL_STATE.roundtablesCollapsed
+  );
+  let currentRoundtablesCollapsedOverride =
+    INITIAL_STATE && typeof INITIAL_STATE.roundtablesCollapsedOverride === 'boolean'
+      ? INITIAL_STATE.roundtablesCollapsedOverride
+      : null;
   const collapsedTaskSet = new Set(
     Array.isArray(INITIAL_STATE && INITIAL_STATE.collapsedTaskIds)
       ? INITIAL_STATE.collapsedTaskIds
@@ -7599,10 +8598,37 @@ body.compact {
         timelineStyle: currentTimelineStyle,
         timelineUnit: currentTimelineUnit,
         quotaCollapsed: currentQuotaCollapsed,
+        ...(currentRoundtablesCollapsedOverride !== null
+          ? { roundtablesCollapsed: currentRoundtablesCollapsedOverride }
+          : {}),
         collapsedTaskIds: Array.from(collapsedTaskSet),
         collapsedNodeKeys: Array.from(collapsedNodeKeySet)
       });
     }
+  }
+
+  function toggleRoundtablesSectionLocal() {
+    currentRoundtablesCollapsed = !currentRoundtablesCollapsed;
+    currentRoundtablesCollapsedOverride = currentRoundtablesCollapsed;
+    const rtSec = $('roundtables');
+    const rtHdr = $('roundtablesHeading');
+    const rtChv = $('roundtablesChevron');
+    const rtLst = $('roundtablesList');
+    if (rtSec) rtSec.classList.toggle('is-collapsed', currentRoundtablesCollapsed);
+    if (rtHdr) {
+      rtHdr.setAttribute('aria-expanded', String(!currentRoundtablesCollapsed));
+      rtHdr.setAttribute(
+        'title',
+        (currentRoundtablesCollapsed ? '展开' : '收起') + '圆桌讨论'
+      );
+    }
+    if (rtChv) rtChv.textContent = currentRoundtablesCollapsed ? '▸' : '▾';
+    if (rtLst) rtLst.hidden = currentRoundtablesCollapsed;
+    saveWebviewState();
+    vscode.postMessage({
+      type: 'roundtableSectionToggle',
+      collapsed: currentRoundtablesCollapsed
+    });
   }
 
   function updateCompactButton() {
@@ -9165,9 +10191,20 @@ body.compact {
             for (let si = 0; si < row.segments.length; si++) {
               const seg = row.segments[si];
               if (!seg || seg.visualKind === 'queued') continue;
-              const wpm = seg.consumption && seg.consumption.weightedTokensPerMin;
-              if (typeof wpm === 'number' && Number.isFinite(wpm) && wpm > 0) {
-                samples.push(wpm);
+              const segHp = resolveCachedHeatProfile(seg);
+              if (segHp && Array.isArray(segHp.buckets) && segHp.buckets.length > 0) {
+                const stepMin = Math.max(1 / 60, (segHp.bucketStepSec || 300) / 60);
+                for (let bi = 0; bi < segHp.buckets.length; bi++) {
+                  const b = segHp.buckets[bi];
+                  if (!Array.isArray(b) || b.length < 2) continue;
+                  const wt = Number(b[1]);
+                  if (Number.isFinite(wt) && wt > 0) samples.push(wt / stepMin);
+                }
+              } else {
+                const wpm = seg.consumption && seg.consumption.weightedTokensPerMin;
+                if (typeof wpm === 'number' && Number.isFinite(wpm) && wpm > 0) {
+                  samples.push(wpm);
+                }
               }
             }
           }
@@ -9229,8 +10266,24 @@ body.compact {
             for (let si = 0; si < row.segments.length; si++) {
               const seg = row.segments[si];
               if (!seg || seg.visualKind === 'queued') continue;
-              const qph = seg.consumption && seg.consumption.quotaPctPerHour;
-              if (typeof qph === 'number' && Number.isFinite(qph) && qph > 0) samples.push(qph);
+              const segHp = resolveCachedHeatProfile(seg);
+              if (segHp && Array.isArray(segHp.buckets) && segHp.buckets.length > 0) {
+                const stepSec = Math.max(1, segHp.bucketStepSec || 300);
+                for (let bi = 0; bi < segHp.buckets.length; bi++) {
+                  const b = segHp.buckets[bi];
+                  if (!Array.isArray(b) || b.length < 2) continue;
+                  const qph = convertBucketToQuotaPctPerHourClient(
+                    Number(b[1]),
+                    typeof b[2] === 'number' ? b[2] : null,
+                    stepSec,
+                    segHp
+                  );
+                  if (typeof qph === 'number' && Number.isFinite(qph) && qph > 0) samples.push(qph);
+                }
+              } else {
+                const qph = seg.consumption && seg.consumption.quotaPctPerHour;
+                if (typeof qph === 'number' && Number.isFinite(qph) && qph > 0) samples.push(qph);
+              }
             }
           }
         }
@@ -9583,9 +10636,34 @@ body.compact {
     const peakBright = 'color-mix(in srgb,var(--c) 44%,var(--tl-peak-target))';
     const peakGlow = 'color-mix(in srgb,var(--c) 32%,var(--tl-peak-target))';
     const capTint = 'color-mix(in srgb,var(--c) var(--tl-cap-tint-pct),var(--paper))';
+    function renderOverdueOverlayClient(x, y, w, h, rLeft, rRight, insetVal) {
+      const ins = typeof insetVal === 'number' ? insetVal : 0.6;
+      const pad = Math.min(ins, Math.max(0, w / 4), Math.max(0, h / 4));
+      const ix = x + pad;
+      const iy = y + pad;
+      const iw = Math.max(1.2, w - pad * 2);
+      const ih = Math.max(1.2, h - pad * 2);
+      const rl = Math.max(0, Math.min(Math.max(0, rLeft - pad), iw / 2, ih / 2));
+      const rr = Math.max(0, Math.min(Math.max(0, rRight - pad), iw / 2, ih / 2));
+      const x2 = ix + iw;
+      const y2 = iy + ih;
+      const d =
+        'M ' + (ix + rl).toFixed(1) + ' ' + iy.toFixed(1) +
+        ' L ' + (x2 - rr).toFixed(1) + ' ' + iy.toFixed(1) +
+        (rr > 0 ? ' Q ' + x2.toFixed(1) + ' ' + iy.toFixed(1) + ' ' + x2.toFixed(1) + ' ' + (iy + rr).toFixed(1) : '') +
+        ' L ' + x2.toFixed(1) + ' ' + (y2 - rr).toFixed(1) +
+        (rr > 0 ? ' Q ' + x2.toFixed(1) + ' ' + y2.toFixed(1) + ' ' + (x2 - rr).toFixed(1) + ' ' + y2.toFixed(1) : '') +
+        ' L ' + (ix + rl).toFixed(1) + ' ' + y2.toFixed(1) +
+        (rl > 0 ? ' Q ' + ix.toFixed(1) + ' ' + y2.toFixed(1) + ' ' + ix.toFixed(1) + ' ' + (y2 - rl).toFixed(1) : '') +
+        ' L ' + ix.toFixed(1) + ' ' + (iy + rl).toFixed(1) +
+        (rl > 0 ? ' Q ' + ix.toFixed(1) + ' ' + iy.toFixed(1) + ' ' + (ix + rl).toFixed(1) + ' ' + iy.toFixed(1) : '') +
+        ' Z';
+      return '<path class="tl-bar-overdue" d="' + d + '" fill="url(#' + uid + '_overdue_hatch)" stroke="var(--amber)" stroke-width="1.2" pointer-events="none"/>';
+    }
     const defs =
       '<defs>' +
       '<pattern id="' + uid + '_hatch" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(40)"><line x1="0" y1="0" x2="0" y2="6" stroke="var(--c)" stroke-opacity="0.34" stroke-width="1.7"/></pattern>' +
+      '<pattern id="' + uid + '_overdue_hatch" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(-45)"><line x1="0" y1="0" x2="0" y2="6" stroke="var(--amber)" stroke-opacity="0.82" stroke-width="1.8"/></pattern>' +
       '<linearGradient id="' + uid + '_grad" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" style="stop-color:var(--c);stop-opacity:0.92"/><stop offset="100%" style="stop-color:var(--c);stop-opacity:0.36"/></linearGradient>' +
       '<linearGradient id="' + uid + '_peakgrad" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" style="stop-color:' + peakBright + ';stop-opacity:1"/><stop offset="38%" style="stop-color:var(--c);stop-opacity:0.96"/><stop offset="100%" style="stop-color:var(--c);stop-opacity:0.48"/></linearGradient>' +
       '</defs>';
@@ -9600,7 +10678,7 @@ body.compact {
 
     if (seg.isEndpoint) {
       const ovRing = seg.isOverdue
-        ? '<circle class="tl-bar-overdue is-endpoint" cx="10" cy="' + badgeY.toFixed(1) + '" r="8" fill="color-mix(in srgb,var(--amber) 24%,transparent)" stroke="var(--amber)" stroke-width="1"/>'
+        ? '<circle class="tl-bar-overdue is-endpoint" cx="10" cy="' + badgeY.toFixed(1) + '" r="8" fill="url(#' + uid + '_overdue_hatch)" stroke="var(--amber)" stroke-width="1.2"/>'
         : '';
       const badgeSvg = useShortCompletedBadge
         ? renderShortCompletedBadgeClient(10, badgeY, uid, resolveShortRateValClient(), effP95, Boolean(seg.isUnread), effFloor)
@@ -9624,7 +10702,7 @@ body.compact {
       const ovXShort = ovStartShort * spanW;
       const ovWShort = Math.max(2, spanW - ovXShort);
       const ovShortSvg = seg.isOverdue
-        ? '<rect class="tl-bar-overdue" x="' + ovXShort.toFixed(1) + '" y="' + (badgeY - 3.5).toFixed(1) + '" width="' + ovWShort.toFixed(1) + '" height="7" rx="3.5" fill="var(--amber)" fill-opacity="0.32" stroke="var(--amber)" stroke-width="0.85" pointer-events="none"/>'
+        ? renderOverdueOverlayClient(ovXShort, badgeY - 3.5, ovWShort, 7, ovStartShort <= 0.001 ? 3.5 : 0, 3.5, 0.5)
         : '';
       const shortBadge = renderShortCompletedBadgeClient(spanW, badgeY, uid, rateWpm, effP95, Boolean(seg.isUnread), effFloor);
       return '<svg class="tl-seg-svg is-short-badge-rate" data-short-badge="1" width="' + spanW.toFixed(1) + '" height="' + H + '" viewBox="0 0 ' + spanW.toFixed(1) + ' ' + H + '" overflow="visible" aria-hidden="true">' + defs + stemSvg + ovShortSvg + clippedMark + shortBadge + '</svg>';
@@ -9660,7 +10738,7 @@ body.compact {
           const spineH = 3.2;
           const spineY = yMid - spineH / 2;
           const ovSvg = seg.isOverdue
-            ? '<rect class="tl-bar-overdue" x="' + ovX.toFixed(1) + '" y="' + (yMid - 4).toFixed(1) + '" width="' + ovW.toFixed(1) + '" height="8" rx="4" fill="var(--amber)" fill-opacity="0.34" stroke="var(--amber)" stroke-width="0.9" pointer-events="none"/>'
+            ? renderOverdueOverlayClient(ovX, yMid - 4, ovW, 8, ovStart <= 0.001 ? 4 : 0, 4)
             : '';
           return '<svg class="tl-seg-svg" data-bar-rate="zero" width="' + spanW.toFixed(1) + '" height="' + H + '" viewBox="0 0 ' + spanW.toFixed(1) + ' ' + H + '" overflow="visible" aria-hidden="true">' + defs + '<rect class="tl-zero-spine" x="0" y="' + spineY.toFixed(1) + '" width="' + spanW.toFixed(1) + '" height="' + spineH + '" rx="1.6" fill="color-mix(in srgb,var(--c) 18%,var(--paper))" stroke="var(--c)" stroke-opacity="0.62" stroke-width="1"/>' + ovSvg + clippedMark + endBadge + '</svg>';
         }
@@ -9668,7 +10746,7 @@ body.compact {
         const capY = 9;
         const floorY = capY + capH - 1.5;
         const ovSvg = seg.isOverdue
-          ? '<rect class="tl-bar-overdue" x="' + ovX.toFixed(1) + '" y="' + capY + '" width="' + ovW.toFixed(1) + '" height="' + capH + '" rx="5.5" fill="var(--amber)" fill-opacity="0.30" stroke="var(--amber)" stroke-width="0.9" pointer-events="none"/>'
+          ? renderOverdueOverlayClient(ovX, capY, ovW, capH, ovStart <= 0.001 ? 5.5 : 0, 5.5)
           : '';
         return '<svg class="tl-seg-svg" data-bar-rate="zero" width="' + spanW.toFixed(1) + '" height="' + H + '" viewBox="0 0 ' + spanW.toFixed(1) + ' ' + H + '" overflow="visible" aria-hidden="true">' + defs + '<rect class="tl-zero-capsule" x="0" y="' + capY + '" width="' + spanW.toFixed(1) + '" height="' + capH + '" rx="5.5" fill="color-mix(in srgb,var(--c) 6%,var(--paper))" stroke="var(--c)" stroke-opacity="0.58" stroke-width="1.1"/><line class="tl-zero-floor" x1="3" y1="' + floorY.toFixed(1) + '" x2="' + Math.max(3, spanW - 3).toFixed(1) + '" y2="' + floorY.toFixed(1) + '" stroke="var(--c)" stroke-opacity="0.72" stroke-width="1.3" stroke-linecap="round"/>' + ovSvg + clippedMark + endBadge + '</svg>';
       }
@@ -9677,14 +10755,14 @@ body.compact {
           const capH = 8;
           const capY = yMid - capH / 2;
           const ovSvg = seg.isOverdue
-            ? '<rect class="tl-bar-overdue" x="' + ovX.toFixed(1) + '" y="' + capY.toFixed(1) + '" width="' + ovW.toFixed(1) + '" height="' + capH + '" rx="4" fill="var(--amber)" fill-opacity="0.34" stroke="var(--amber)" stroke-width="0.9" pointer-events="none"/>'
+            ? renderOverdueOverlayClient(ovX, capY, ovW, capH, ovStart <= 0.001 ? 4 : 0, 4)
             : '';
           return '<svg class="tl-seg-svg" data-bar-rate="unknown" width="' + spanW.toFixed(1) + '" height="' + H + '" viewBox="0 0 ' + spanW.toFixed(1) + ' ' + H + '" overflow="visible" aria-hidden="true">' + defs + '<rect x="0" y="' + capY.toFixed(1) + '" width="' + spanW.toFixed(1) + '" height="' + capH + '" rx="4" fill="transparent" stroke="var(--c)" stroke-opacity="0.68" stroke-width="1.1" stroke-dasharray="3.5 2.5"/>' + ovSvg + clippedMark + endBadge + '</svg>';
         }
         const capH = 15;
         const capY = 9;
         const ovSvg = seg.isOverdue
-          ? '<rect class="tl-bar-overdue" x="' + ovX.toFixed(1) + '" y="' + capY + '" width="' + ovW.toFixed(1) + '" height="' + capH + '" rx="5.5" fill="var(--amber)" fill-opacity="0.30" stroke="var(--amber)" stroke-width="0.9" pointer-events="none"/>'
+          ? renderOverdueOverlayClient(ovX, capY, ovW, capH, ovStart <= 0.001 ? 5.5 : 0, 5.5)
           : '';
         return '<svg class="tl-seg-svg" data-bar-rate="unknown" width="' + spanW.toFixed(1) + '" height="' + H + '" viewBox="0 0 ' + spanW.toFixed(1) + ' ' + H + '" overflow="visible" aria-hidden="true">' + defs + '<rect x="0" y="' + capY + '" width="' + spanW.toFixed(1) + '" height="' + capH + '" rx="5.5" fill="transparent" stroke="var(--c)" stroke-opacity="0.68" stroke-width="1.1" stroke-dasharray="3.5 2.5"/>' + ovSvg + clippedMark + endBadge + '</svg>';
       }
@@ -9697,7 +10775,7 @@ body.compact {
         const rx = symH / 2;
         const strokeCol = mapped.isOver ? peakBright : 'var(--c)';
         const ovSvg = seg.isOverdue
-          ? '<rect class="tl-bar-overdue" x="' + ovX.toFixed(1) + '" y="' + sy.toFixed(1) + '" width="' + ovW.toFixed(1) + '" height="' + symH.toFixed(1) + '" rx="' + rx.toFixed(1) + '" fill="var(--amber)" fill-opacity="0.34" stroke="var(--amber)" stroke-width="0.9" pointer-events="none"/>'
+          ? renderOverdueOverlayClient(ovX, sy, ovW, symH, ovStart <= 0.001 ? rx : 0, rx)
           : '';
         return '<svg class="tl-seg-svg" width="' + spanW.toFixed(1) + '" height="' + H + '" viewBox="0 0 ' + spanW.toFixed(1) + ' ' + H + '" overflow="visible" aria-hidden="true">' + defs + '<rect x="0" y="' + sy.toFixed(1) + '" width="' + spanW.toFixed(1) + '" height="' + symH.toFixed(1) + '" rx="' + rx.toFixed(1) + '" fill="color-mix(in srgb,var(--c) 24%,var(--paper))" stroke="' + strokeCol + '" stroke-opacity="' + (mapped.isOver ? '0.95' : '0.68') + '" stroke-width="1.1" stroke-dasharray="4 2.5"/><rect x="0" y="' + sy.toFixed(1) + '" width="' + spanW.toFixed(1) + '" height="' + symH.toFixed(1) + '" rx="' + rx.toFixed(1) + '" fill="url(#' + uid + '_hatch)" pointer-events="none"/>' + ovSvg + clippedMark + endBadge + '</svg>';
       }
@@ -9709,7 +10787,7 @@ body.compact {
       const fillY = capY + capH - fillH;
       const topLineCol = mapped.isOver ? peakBright : 'var(--c)';
       const ovSvg = seg.isOverdue
-        ? '<rect class="tl-bar-overdue" x="' + ovX.toFixed(1) + '" y="' + capY + '" width="' + ovW.toFixed(1) + '" height="' + capH + '" fill="var(--amber)" fill-opacity="0.32" pointer-events="none"/>'
+        ? renderOverdueOverlayClient(ovX, capY, ovW, capH, ovStart <= 0.001 ? 5.5 : 0, 5.5)
         : '';
       return '<svg class="tl-seg-svg" width="' + spanW.toFixed(1) + '" height="' + H + '" viewBox="0 0 ' + spanW.toFixed(1) + ' ' + H + '" overflow="visible" aria-hidden="true">' + defs + '<clipPath id="' + uid + '_clip"><rect x="0" y="' + capY + '" width="' + spanW.toFixed(1) + '" height="' + capH + '" rx="5.5"/></clipPath><rect x="0" y="' + capY + '" width="' + spanW.toFixed(1) + '" height="' + capH + '" rx="5.5" fill="' + capTint + '" stroke="var(--c)" stroke-opacity="0.48" stroke-width="1" stroke-dasharray="3.5 2.2"/><g clip-path="url(#' + uid + '_clip)"><rect x="0" y="' + fillY.toFixed(1) + '" width="' + spanW.toFixed(1) + '" height="' + fillH.toFixed(1) + '" fill="color-mix(in srgb,var(--c) 34%,var(--paper))"/><rect x="0" y="' + fillY.toFixed(1) + '" width="' + spanW.toFixed(1) + '" height="' + fillH.toFixed(1) + '" fill="url(#' + uid + '_hatch)" pointer-events="none"/><line x1="0" y1="' + fillY.toFixed(1) + '" x2="' + spanW.toFixed(1) + '" y2="' + fillY.toFixed(1) + '" stroke="' + topLineCol + '" stroke-opacity="' + (mapped.isOver ? '1' : '0.88') + '" stroke-width="' + (mapped.isOver ? '1.6' : '1.25') + '" stroke-dasharray="4 2.5"/>' + ovSvg + '</g>' + clippedMark + endBadge + '</svg>';
     }
@@ -9770,7 +10848,7 @@ body.compact {
         }
       }
       const ovSvg = seg.isOverdue
-        ? '<rect class="tl-bar-overdue" x="' + ovX.toFixed(1) + '" y="' + (yMid - 5).toFixed(1) + '" width="' + ovW.toFixed(1) + '" height="10" rx="4" fill="var(--amber)" fill-opacity="0.28" stroke="var(--amber)" stroke-width="0.9" pointer-events="none"/>'
+        ? renderOverdueOverlayClient(ovX, yMid - 5, ovW, 10, ovStart <= 0.001 ? 4 : 0, 4)
         : '';
       return '<svg class="tl-seg-svg" width="' + spanW.toFixed(1) + '" height="' + H + '" viewBox="0 0 ' + spanW.toFixed(1) + ' ' + H + '" overflow="visible" aria-hidden="true">' + defs + body + ovSvg + clippedMark + endBadge + '</svg>';
     }
@@ -9824,7 +10902,7 @@ body.compact {
         hits += '<rect class="tl-svg-bucket" data-bucket-idx="' + b.idx + '" x="' + b.x0.toFixed(1) + '" y="2" width="' + Math.max(4, b.w).toFixed(1) + '" height="' + (H - 4) + '" fill="transparent"/>';
       }
       const ovSvg = seg.isOverdue
-        ? '<rect class="tl-bar-overdue" x="' + ovX.toFixed(1) + '" y="' + capY + '" width="' + ovW.toFixed(1) + '" height="' + capH + '" fill="var(--amber)" fill-opacity="0.30" pointer-events="none"/>'
+        ? renderOverdueOverlayClient(ovX, capY, ovW, capH, ovStart <= 0.001 ? 5.5 : 0, 5.5)
         : '';
       return '<svg class="tl-seg-svg" width="' + spanW.toFixed(1) + '" height="' + H + '" viewBox="0 0 ' + spanW.toFixed(1) + ' ' + H + '" overflow="visible" aria-hidden="true">' + defs + '<clipPath id="' + uid + '_capclip"><rect x="0" y="' + capY + '" width="' + spanW.toFixed(1) + '" height="' + capH + '" rx="5.5"/></clipPath><clipPath id="' + uid + '_topclip"><rect x="0" y="0" width="' + spanW.toFixed(1) + '" height="' + capY + '"/></clipPath><rect x="0" y="' + capY + '" width="' + spanW.toFixed(1) + '" height="' + capH + '" rx="5.5" fill="' + capTint + '"/><g clip-path="url(#' + uid + '_capclip)"><path d="' + smooth.areaD + '" fill="url(#' + uid + '_grad)"/><path d="' + smooth.topD + '" fill="none" stroke="var(--c)" stroke-width="1.4" stroke-linecap="round"/>' + ovSvg + '</g><rect x="0" y="' + capY + '" width="' + spanW.toFixed(1) + '" height="' + capH + '" rx="5.5" fill="none" stroke="var(--c)" stroke-opacity="0.46" stroke-width="1"/><g clip-path="url(#' + uid + '_topclip)"><path d="' + smooth.areaD + '" fill="url(#' + uid + '_peakgrad)" fill-opacity="0.96"/><path d="' + smooth.topD + '" fill="none" stroke="' + peakBright + '" stroke-width="1.6" stroke-linecap="round"/></g>' + hits + clippedMark + endBadge + '</svg>';
     }
@@ -9851,23 +10929,30 @@ body.compact {
       }
     }
     const ovSvg = seg.isOverdue
-      ? '<rect class="tl-bar-overdue" x="' + ovX.toFixed(1) + '" y="' + capY + '" width="' + ovW.toFixed(1) + '" height="' + capH + '" fill="var(--amber)" fill-opacity="0.30" pointer-events="none"/>'
+      ? renderOverdueOverlayClient(ovX, capY, ovW, capH, ovStart <= 0.001 ? 5.5 : 0, 5.5)
       : '';
     return '<svg class="tl-seg-svg" width="' + spanW.toFixed(1) + '" height="' + H + '" viewBox="0 0 ' + spanW.toFixed(1) + ' ' + H + '" overflow="visible" aria-hidden="true">' + defs + '<clipPath id="' + uid + '_capclip"><rect x="0" y="' + capY + '" width="' + spanW.toFixed(1) + '" height="' + capH + '" rx="5.5"/></clipPath><rect x="0" y="' + capY + '" width="' + spanW.toFixed(1) + '" height="' + capH + '" rx="5.5" fill="' + capTint + '"/><g clip-path="url(#' + uid + '_capclip)">' + innerBars + ovSvg + '</g><rect x="0" y="' + capY + '" width="' + spanW.toFixed(1) + '" height="' + capH + '" rx="5.5" fill="none" stroke="var(--c)" stroke-opacity="0.46" stroke-width="1" pointer-events="none"/>' + outerCrowns + clippedMark + endBadge + '</svg>';
   }
 
-  function buildHeatGradientCss(hp, clippedStartMs, clippedEndMs, widthPx) {
+  function buildHeatGradientCss(hp, clippedStartMs, clippedEndMs, widthPx, unit, p95Quota) {
     if (!hp || !Array.isArray(hp.buckets) || hp.buckets.length === 0) return '';
+    const effUnit = normalizeTimelineUnit(unit);
     const wBucket = Math.max(16, Math.round(Math.max(16, widthPx || 120) / 8) * 8);
     const themeKey = document.body ? document.body.className : '';
-    const cacheKey = hp.sessionKey + '|' + hp.profileRevision + '|' + hp.bucketStepSec + '|' + wBucket + '|' + themeKey;
+    const qKey = effUnit === 'quota_pct_hr' ? Math.round((Number(p95Quota) || 0) * 100) : 0;
+    const cacheKey = hp.sessionKey + '|' + hp.profileRevision + '|' + hp.bucketStepSec + '|' + wBucket + '|' + themeKey + '|' + effUnit + '|' + qKey;
     const cached = heatGradCache.get(cacheKey);
     if (cached !== undefined) return cached;
 
     const spanMs = Math.max(1, clippedEndMs - clippedStartMs);
-    const stepMs = (hp.bucketStepSec || 300) * 1000;
+    const stepSec = Math.max(1, hp.bucketStepSec || 300);
+    const stepMs = stepSec * 1000;
     const minPxFrac = 1 / Math.max(16, widthPx || 120);
     const pctByLvl = { 0: 8, 1: 24, 2: 44, 3: 64, 4: 82, 5: 96 };
+    const canUseQuota =
+      effUnit === 'quota_pct_hr' &&
+      ((typeof hp.quotaPctPer1mWt === 'number' && hp.quotaPctPer1mWt > 0) ||
+        (hp.quotaCalibrationUnit === 'usd' && typeof hp.quotaKPerUnit === 'number' && hp.quotaKPerUnit > 0));
 
     // Merge buckets narrower than 1px (taking peak intensity in merged slice)
     const merged = [];
@@ -9878,7 +10963,18 @@ body.compact {
       const bEnd = bStart + stepMs;
       const f0 = Math.max(0, Math.min(1, (bStart - clippedStartMs) / spanMs));
       const f1 = Math.max(f0, Math.min(1, (bEnd - clippedStartMs) / spanMs));
-      const lvl = b[3] !== null && b[3] !== undefined ? Number(b[3]) : 1;
+      if (f1 <= f0) continue;
+      let lvl = b[3] !== null && b[3] !== undefined ? Number(b[3]) : 1;
+      if (canUseQuota) {
+        const qph = convertBucketToQuotaPctPerHourClient(
+          Number(b[1]) || 0,
+          typeof b[2] === 'number' ? b[2] : null,
+          stepSec,
+          hp
+        );
+        const qlvl = quotaRateToHeatLevelClient(qph, p95Quota);
+        if (qlvl !== null) lvl = qlvl;
+      }
       const last = merged.length > 0 ? merged[merged.length - 1] : null;
       if (last && (f1 - last.f0) < minPxFrac && f0 <= last.f1 + minPxFrac) {
         last.f1 = Math.max(last.f1, f1);
@@ -9988,20 +11084,34 @@ body.compact {
   function renderSegmentButtonInto(btnEl, row, seg, isConvRow, resolvedHeat) {
     const segId = seg.segmentId || ((row.workId || row.taskId) + ':' + (seg.roundId || row.taskId));
     const cliVal = seg.cli || row.cli || 'unknown';
+    const segHeat = resolveCachedHeatProfile(seg) || resolvedHeat;
+    const hasGraphicBuckets = Boolean(
+      seg.visualKind !== 'queued' &&
+      segHeat &&
+      Array.isArray(segHeat.buckets) &&
+      segHeat.buckets.length > 0
+    );
+    const isHeatBar = hasGraphicBuckets;
     const segUseQuota =
       currentTimelineUnit === 'quota_pct_hr' &&
       seg.consumption &&
       typeof seg.consumption.quotaPctPerHour === 'number' &&
       Number.isFinite(seg.consumption.quotaPctPerHour) &&
       seg.consumption.quotaPctPerHour > 0;
-    const effLvlVal = segUseQuota
+    let effLvlVal = segUseQuota
       ? quotaRateToHeatLevelClient(seg.consumption.quotaPctPerHour, currentTimelineP95Quota)
       : (seg.consumption ? seg.consumption.level : null);
+    if ((effLvlVal === null || effLvlVal === undefined) && isHeatBar && segHeat) {
+      let maxLvl = 1;
+      for (let bi = 0; bi < segHeat.buckets.length; bi++) {
+        const b = segHeat.buckets[bi];
+        if (Array.isArray(b) && typeof b[3] === 'number' && b[3] > maxLvl) maxLvl = b[3];
+      }
+      effLvlVal = maxLvl;
+    }
     const lvl = effLvlVal !== null && effLvlVal !== undefined
       ? String(effLvlVal)
       : 'unknown';
-    const isHeatBar = Boolean(isConvRow && resolvedHeat && Array.isArray(resolvedHeat.buckets) && resolvedHeat.buckets.length > 0);
-    const hasGraphicBuckets = Boolean(resolvedHeat && Array.isArray(resolvedHeat.buckets) && resolvedHeat.buckets.length > 0);
     const isGraphicStyle = currentTimelineStyle !== 'color';
     const barH = Math.max(5, 13 - 3 * Math.min(row.depth || 0, 3));
     const tipText = seg.tooltip || row.tooltip || '';
@@ -10009,7 +11119,7 @@ body.compact {
     btnEl.__segRef = seg;
     btnEl.__rowRef = row;
     btnEl.__isConvRow = isConvRow;
-    btnEl.__heatProfile = (isGraphicStyle ? hasGraphicBuckets : isHeatBar) ? resolvedHeat : null;
+    btnEl.__heatProfile = hasGraphicBuckets ? segHeat : null;
     btnEl.__clippedStartMs = seg.clippedStartMs || row.clippedStartMs || 0;
     btnEl.__clippedEndMs = seg.clippedEndMs || row.clippedEndMs || 0;
     tlSegTipMap.set(segId, tipText);
@@ -10114,7 +11224,7 @@ body.compact {
         : -1;
     const consSig =
       currentTimelineUnit + '|' + cliVal + '|' + lvl + '|' + segWpmRounded + '|' + overStartPct + '|' +
-      (hasGraphicBuckets && resolvedHeat ? resolvedHeat.profileRevision : '');
+      (hasGraphicBuckets && segHeat ? segHeat.profileRevision : '');
     if (btnEl.__consSig !== consSig) {
       btnEl.__consSig = consSig;
       btnEl.setAttribute('data-cli', cliVal);
@@ -10122,6 +11232,7 @@ body.compact {
       if (!isGraphicStyle && seg.isOverdue && !seg.isEndpoint) {
         const ovEl = btnEl.querySelector('.tl-bar-overdue');
         if (ovEl && ovEl.style) {
+          ovEl.classList.toggle('full', overStartPct === 0);
           ovEl.style.left = overStartPct + '%';
           ovEl.style.width = (Math.round((100 - overStartPct) * 100) / 100) + '%';
         }
@@ -10395,7 +11506,9 @@ body.compact {
               b.__heatProfile,
               b.__clippedStartMs,
               b.__clippedEndMs,
-              lenRounded
+              lenRounded,
+              currentTimelineUnit,
+              currentTimelineP95Quota
             );
             if (grad && b.__lastHeatGrad !== grad) {
               b.__lastHeatGrad = grad;
@@ -10726,6 +11839,7 @@ body.compact {
           '<span class="tl-leg-cli" data-cli="agy"><i></i>agy</span>' +
           '<span class="tl-leg-sep" aria-hidden="true">|</span>' +
           rateMid +
+          '<span class="tl-leg-overdue" title="超出预计时长（琥珀斜纹与边框叠加于速率之上）"><b class="tl-sw ov"></b>超时</span>' +
           '<span class="tl-leg-sep" aria-hidden="true">|</span>' +
           '<span class="tl-leg-glyph">✓ 完成 <strong>' + (sc.completed || 0) + '</strong></span>' +
           '<span class="tl-leg-glyph">✗ 失败 <strong>' + (sc.failed || 0) + '</strong></span>' +
@@ -10879,17 +11993,50 @@ body.compact {
       reconcileTimeline(payload.timeline);
     }
 
-    // Incremental Roundtable reconciliation (only touch DOM when revision/UI signature changes)
+    // Incremental Roundtable reconciliation (only touch list DOM when revision/UI signature changes;
+    // section collapse toggles independently so each table keeps its own expanded state)
     const rtSectionEl = $('roundtables');
+    const rtHeadingEl = $('roundtablesHeading');
+    const rtChevEl = $('roundtablesChevron');
     const rtListEl = $('roundtablesList');
     const rtCountEl = $('roundtablesCount');
+    const rtSummaryEl = $('roundtablesSummary');
     if (rtSectionEl && rtListEl) {
       const nextRtSig = String(payload.roundtablesSignature || 'rt:0');
       const nextRtCount = Number(payload.roundtablesCount || 0);
+      currentRoundtablesCollapsed = Boolean(payload.roundtablesCollapsed);
+      if (
+        typeof payload.roundtablesCollapsedOverride === 'boolean' ||
+        payload.roundtablesCollapsedOverride === null
+      ) {
+        currentRoundtablesCollapsedOverride = payload.roundtablesCollapsedOverride;
+      }
+      rtSectionEl.hidden = nextRtCount <= 0;
+      if (rtCountEl && rtCountEl.textContent !== String(nextRtCount)) {
+        rtCountEl.textContent = String(nextRtCount);
+      }
+      if (rtSummaryEl) {
+        const nextSummaryHtml = String(payload.roundtablesSummaryHtml || '');
+        if (rtSummaryEl.dataset.summaryHtml !== nextSummaryHtml) {
+          rtSummaryEl.dataset.summaryHtml = nextSummaryHtml;
+          rtSummaryEl.innerHTML = nextSummaryHtml;
+        }
+        rtSummaryEl.hidden = !nextSummaryHtml;
+      }
+      rtSectionEl.classList.toggle('is-collapsed', currentRoundtablesCollapsed);
+      if (rtHeadingEl) {
+        rtHeadingEl.setAttribute('aria-expanded', String(!currentRoundtablesCollapsed));
+        rtHeadingEl.setAttribute(
+          'title',
+          (currentRoundtablesCollapsed ? '展开' : '收起') + '圆桌讨论'
+        );
+      }
+      if (rtChevEl) {
+        rtChevEl.textContent = currentRoundtablesCollapsed ? '▸' : '▾';
+      }
+      rtListEl.hidden = currentRoundtablesCollapsed;
       if (rtSectionEl.dataset.rtSig !== nextRtSig) {
         rtSectionEl.dataset.rtSig = nextRtSig;
-        rtSectionEl.hidden = nextRtCount <= 0;
-        if (rtCountEl) rtCountEl.textContent = String(nextRtCount);
         rtListEl.innerHTML = nextRtCount > 0 ? String(payload.roundtablesHtml || '') : '';
       }
     }
@@ -11307,6 +12454,12 @@ body.compact {
         }
         return;
       }
+      if (current.id === 'roundtablesHeading') {
+        event.preventDefault();
+        event.stopPropagation();
+        toggleRoundtablesSectionLocal();
+        return;
+      }
       if (current.classList.contains('conv-row')) {
         event.preventDefault();
         const sessionKey = current.getAttribute('data-session-key') || '';
@@ -11612,6 +12765,14 @@ body.compact {
       return;
     }
 
+    const rtSecHdr = target.closest('#roundtablesHeading');
+    if (rtSecHdr) {
+      event.preventDefault();
+      event.stopPropagation();
+      toggleRoundtablesSectionLocal();
+      return;
+    }
+
     const unitBtn = target.closest('.tl-unit-btn');
     if (unitBtn) {
       event.preventDefault();
@@ -11801,6 +12962,9 @@ body.compact {
     if (t && typeof t.closest === 'function') {
       const rtActEl = t.closest('[data-act^="roundtable"]');
       if (rtActEl) {
+        if (rtActEl.id === 'roundtablesHeading') {
+          return;
+        }
         event.preventDefault();
         event.stopPropagation();
         vscode.postMessage({
@@ -12122,6 +13286,10 @@ body.compact {
   close(): void {
     this.stopElapsedTimer();
     this.stopUsageTimer();
+    if (this.promptRefreshTimer) {
+      clearTimeout(this.promptRefreshTimer);
+      this.promptRefreshTimer = null;
+    }
     this.clearPanelBindings();
     if (this.panel) {
       const p = this.panel;
@@ -12136,6 +13304,10 @@ body.compact {
 
   dispose(): void {
     this.disposed = true;
+    if (this.scoreAsksRefreshTimer) {
+      clearTimeout(this.scoreAsksRefreshTimer);
+      this.scoreAsksRefreshTimer = null;
+    }
     this.unreadSub?.dispose();
     this.unreadSub = null;
     if (this.ownsUnreadStore) {

@@ -1171,7 +1171,7 @@ def delegate_task(
     model: str | None = None,
     brief_text: str | None = None,
     brief_file: str | Path | None = None,
-    role: str = "worker",
+    role: str | None = None,
     cwd: str | Path | None = None,
     card_id: str | None = None,
     resume_sid: str | None = None,
@@ -1181,6 +1181,7 @@ def delegate_task(
     eta: str | int | float | None = None,
     eta_s: int | None = None,
     isolate: bool = False,
+    role_explicit: bool = False,
     requested_by: str = "model",
     explicit_parent_task_id: str | None = None,
     resume_cli_home: str | Path | None = None,
@@ -1200,6 +1201,7 @@ def delegate_task(
     _verified_caller: CallerIdentity | None = None,
 ) -> tuple[int, dict[str, Any]]:
     """Validate, stage/register, enforce single writer, and dispatch a delegated task."""
+    role = role or "worker"
     validate_task_role(role)
     if requested_by not in ("user", "model"):
         raise ValueError(f"Unsupported requested_by {requested_by!r}; expected 'user' or 'model'")
@@ -1391,6 +1393,22 @@ def delegate_task(
         if isinstance(resolved_target_work, Mapping)
         else role
     )
+    if role_explicit and effective_role != role:
+        return (
+            2,
+            {
+                "ok": False,
+                "error": "role_mismatch",
+                "work_id": resolved_target_wid,
+                "work_role": effective_role,
+                "requested_role": role,
+                "message": (
+                    f"Work {resolved_target_wid} runs as {effective_role!r}; continuing it cannot change the role "
+                    f"to {role!r}. Omit --role to continue as {effective_role!r}, or use --fork <session_id> "
+                    f"--role {role} to start new work with the same context."
+                ),
+            },
+        )
     if isinstance(resolved_target_work, Mapping) and target_snapshot_override is None:
         w_snap = resolved_target_work.get("target_snapshot")
         if isinstance(w_snap, Mapping):

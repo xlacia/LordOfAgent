@@ -362,6 +362,39 @@ function readRolloutTailQuotaAndUsage(sessionPath) {
   return { rateLimits, rateLimitsTs, totalTokenUsage, lastTokenUsage };
 }
 
+// Cumulative session totals before and after this run, read from the rollout itself. The baseline is
+// the first in-run total minus its own step, so it also covers history inherited by a fork.
+function readRunTotalsFromRollout(sessionPath, runStartMs) {
+  const text = readTailText(sessionPath, 256 * 1024 * 1024);
+  let base = null;
+  let post = null;
+  for (const line of text.split(/\r?\n/)) {
+    if (!line.includes('"token_count"')) continue;
+    let obj;
+    try {
+      obj = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    const info = obj?.payload?.type === "token_count" ? obj.payload.info : null;
+    if (!info?.total_token_usage) continue;
+    const ts = Date.parse(obj.timestamp || "");
+    if (!Number.isFinite(ts) || ts < runStartMs - 1000) continue;
+    if (base === null) {
+      if (!info.last_token_usage) return null;
+      base = subtractRawUsage(info.total_token_usage, info.last_token_usage);
+    }
+    post = info.total_token_usage;
+  }
+  return base && post ? { base, post } : null;
+}
+
+function sameRawUsage(a, b) {
+  return ["input_tokens", "cached_input_tokens", "output_tokens"].every(
+    (k) => nonnegInt(a?.[k]) === nonnegInt(b?.[k]),
+  );
+}
+
 function findNewestRolloutFile(codexHome) {
   if (!codexHome) return null;
   const sessionsRoot = path.join(codexHome, "sessions");
@@ -696,6 +729,7 @@ async function main() {
   const allowAccountUsageFiles = request.readAccountUsageFiles === true;
 
   // Capture pre-run baseline & quota_start fail-open before launching Codex (F5 gated).
+  const runStartMs = Date.now();
   let preRunTokenBaseline = null;
   let quotaStart = null;
   try {
@@ -945,7 +979,14 @@ async function main() {
       dst.total = dst.input + dst.cached + dst.cache_write + dst.output;
     };
 
-    if (turnUsages.length > 0) {
+    // A resumed or forked `codex exec` may report turn usage as the whole session's running total
+    // instead of this run's own usage; it then equals the rollout's final total.
+    const runTotals = isResumedOrForked && sessionPath ? readRunTotalsFromRollout(sessionPath, runStartMs) : null;
+    const lastTurnUsage = turnUsages.length > 0 ? turnUsages[turnUsages.length - 1] : null;
+    if (runTotals && lastTurnUsage && sameRawUsage(lastTurnUsage, runTotals.post)) {
+      aggTokens = splitCodexTokens(subtractRawUsage(runTotals.post, runTotals.base));
+    } else if (turnUsages.length > 0) {
+      if (isResumedOrForked && !runTotals) baselineUncertain = true;
       aggTokens = { input: 0, cached: 0, cached_input: 0, cache_write: 0, output: 0, reasoning: 0, total: 0 };
       for (const tu of turnUsages) {
         if (tu.cumulative && isResumedOrForked && !preRunTokenBaseline) {

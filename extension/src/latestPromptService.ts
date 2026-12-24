@@ -14,7 +14,9 @@ import { recordPerfCounter } from "./perfCounters";
 
 export const LATEST_PROMPT_PREVIEW_MAX_CHARS = 300;
 const INITIAL_BACKWARD_CHUNK_BYTES = 64 * 1024;
+const ASYNC_STEP_CHUNK_BYTES = 512 * 1024;
 const MAX_BACKWARD_SCAN_BYTES = 512 * 1024;
+const MAX_ASYNC_BACKWARD_SCAN_BYTES = 32 * 1024 * 1024;
 const MAX_APPEND_FAST_BYTES = 128 * 1024;
 const MAX_CONCURRENCY = 4;
 const CACHE_MAX_ENTRIES = 512;
@@ -39,6 +41,8 @@ const CLAUDE_SYNTHETIC_PREFIXES = [
   "<scheduled-task",
   "<subagent",
   "<channel",
+  "<local-command-",
+  "<command-name>",
 ];
 
 function isPlainObject(val: unknown): val is Record<string, unknown> {
@@ -102,9 +106,12 @@ function extractPromptFromRecord(
     ) {
       return null;
     }
+    const rawOrigin = rec.origin;
     const origin =
-      typeof rec.origin === "string"
-        ? rec.origin.toLowerCase()
+      isPlainObject(rawOrigin) && typeof rawOrigin.kind === "string"
+        ? rawOrigin.kind.toLowerCase()
+        : typeof rawOrigin === "string"
+        ? rawOrigin.toLowerCase()
         : typeof rec.source === "string"
         ? rec.source.toLowerCase()
         : "";
@@ -330,6 +337,7 @@ function findLatestPromptInLines(
         cur = parent;
       }
     }
+    // First pass: prefer active-branch uuid chain (ignores abandoned rewound sibling branches).
     for (let i = parsedRecs.length - 1; i >= 0; i--) {
       const rec = parsedRecs[i];
       const u = typeof rec.uuid === "string" && rec.uuid.trim() ? rec.uuid.trim() : null;
@@ -347,6 +355,51 @@ function findLatestPromptInLines(
           previewText: capPreviewText(extracted.text),
           timestamp: extracted.timestamp,
         };
+      }
+    }
+    // Second pass: if the tail-most chain broke across a compact/reset boundary (parentUuid === null
+    // or outside this chunk) without finding a user prompt, scan remaining non-sidechain records
+    // in reverse order, skipping only explicit sibling forks of an active branch parent.
+    if (activeUuids && activeUuids.size > 0) {
+      const activeParents = new Set<string>();
+      for (const au of activeUuids) {
+        const r = byUuid.get(au);
+        const p =
+          r && typeof r.parentUuid === "string" && r.parentUuid.trim()
+            ? r.parentUuid.trim()
+            : r && typeof r.parent_uuid === "string" && r.parent_uuid.trim()
+            ? r.parent_uuid.trim()
+            : null;
+        if (p) activeParents.add(p);
+      }
+      for (let i = parsedRecs.length - 1; i >= 0; i--) {
+        const rec = parsedRecs[i];
+        const u = typeof rec.uuid === "string" && rec.uuid.trim() ? rec.uuid.trim() : null;
+        if (u && activeUuids.has(u)) {
+          continue;
+        }
+        const p =
+          typeof rec.parentUuid === "string" && rec.parentUuid.trim()
+            ? rec.parentUuid.trim()
+            : typeof rec.parent_uuid === "string" && rec.parent_uuid.trim()
+            ? rec.parent_uuid.trim()
+            : null;
+        // Skip genuine abandoned sibling branches that forked off a parent already followed by the active leaf.
+        if (p && activeParents.has(p)) {
+          continue;
+        }
+        const extracted = extractPromptFromRecord("claude", rec);
+        if (extracted && extracted.text) {
+          const fullText =
+            opts?.capFullText && extracted.text.length > opts.capFullText
+              ? extracted.text.slice(0, opts.capFullText)
+              : extracted.text;
+          return {
+            fullText,
+            previewText: capPreviewText(extracted.text),
+            timestamp: extracted.timestamp,
+          };
+        }
       }
     }
     return null;
@@ -619,31 +672,47 @@ export class LatestPromptService {
             });
             result = appendedPrompt ?? cachedNow.result;
           } else {
-            // Backward bounded chunk scan from EOF (64 KiB -> 256 KiB -> 512 KiB max)
-            let scanBytes = INITIAL_BACKWARD_CHUNK_BYTES;
-            while (true) {
-              const readLen = Math.min(fileSize, scanBytes);
-              const startPos = fileSize - readLen;
+            // Non-overlapping backward chunk scan from EOF (64 KiB tail first, then 512 KiB chunks up to 32 MiB async max).
+            // Never re-reads overlapping bytes; preserves partial first-line carry cleanly across chunks.
+            let pos = fileSize;
+            let scannedBytes = 0;
+            let carryBuf: Buffer = Buffer.alloc(0);
+            let stepBytes = INITIAL_BACKWARD_CHUNK_BYTES;
+            while (pos > 0 && scannedBytes < MAX_ASYNC_BACKWARD_SCAN_BYTES) {
+              const remainingBudget = MAX_ASYNC_BACKWARD_SCAN_BYTES - scannedBytes;
+              const readLen = Math.min(pos, stepBytes, remainingBudget);
+              if (readLen <= 0) break;
+              pos -= readLen;
               const buf = Buffer.allocUnsafe(readLen);
-              const { bytesRead } = await fh.read(buf, 0, readLen, startPos);
+              const { bytesRead } = await fh.read(buf, 0, readLen, pos);
               recordPerfCounter("latestPromptReads", 1);
               recordPerfCounter("latestPromptBytes", bytesRead);
-              const lines = splitCompleteLines(
-                buf.subarray(0, bytesRead),
-                startPos === 0
-              );
-              const found = findLatestPromptInLines(cli, lines, {
+              scannedBytes += bytesRead;
+              const chunk = buf.subarray(0, bytesRead);
+              const combined =
+                carryBuf.length > 0 ? Buffer.concat([chunk, carryBuf]) : chunk;
+              const text = combined.toString("utf8");
+              const rawLines = text.split(/\r?\n/);
+              if (pos > 0 && rawLines.length > 1) {
+                const firstFrag = rawLines.shift() ?? "";
+                carryBuf =
+                  firstFrag.length <= 2 * 1024 * 1024
+                    ? Buffer.from(firstFrag, "utf8")
+                    : Buffer.alloc(0);
+              } else {
+                carryBuf = Buffer.alloc(0);
+              }
+              const found = findLatestPromptInLines(cli, rawLines, {
                 capFullText: capFull,
               });
               if (found) {
                 result = found;
                 break;
               }
-              if (startPos === 0 || scanBytes >= MAX_BACKWARD_SCAN_BYTES) {
-                result = cachedNow?.result ?? null;
-                break;
-              }
-              scanBytes = Math.min(MAX_BACKWARD_SCAN_BYTES, scanBytes * 4);
+              stepBytes = ASYNC_STEP_CHUNK_BYTES;
+            }
+            if (!result) {
+              result = cachedNow?.result ?? null;
             }
           }
         } catch {

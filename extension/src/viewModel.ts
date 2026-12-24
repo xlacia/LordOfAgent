@@ -289,7 +289,7 @@ export function getStatusBadgeSpec(
         kind,
         symbol: `↳${n}`,
         text: `↳${n}`,
-        fullLabel: fullLabelOverride || `等子任务（${n} 运行中）`,
+        fullLabel: fullLabelOverride || `调度中（${n} 运行中）`,
         tone: "accent",
         isRunningAnimated: false,
         hideBadge: false,
@@ -369,7 +369,9 @@ export function resolveLivePendingReopenTerminal(
   state: Pick<HubState, "terminals">,
   sess: SessionRecord | null | undefined
 ): TerminalRecord | null {
-  if (!sess || sess.closed) {
+  // A closed session whose reopen is still pending already owns the new terminal (codex binds only on
+  // its first prompt), so the terminal must resolve to it instead of looking like a separate CLI.
+  if (!sess || (sess.closed && sess.reopen_status !== "pending")) {
     return null;
   }
   const rtid =
@@ -3751,7 +3753,7 @@ export function getTaskStatusChip(
     (subState === "waiting_child" ||
       (Array.isArray(task?.waiting_on) && task!.waiting_on!.length > 0))
   ) {
-    return { text: "等子任务", tone: "info" };
+    return { text: "调度中", tone: "info" };
   }
   switch (status) {
     case "starting":
@@ -3792,7 +3794,7 @@ export type WorkDerivedStatusWord =
   | "等你回复"
   | "停止未确认"
   | "取消中"
-  | "等子任务"
+  | "调度中"
   | "运行中"
   | "启动中"
   | "已暂挂"
@@ -4025,7 +4027,7 @@ function workStatusWordToTaskStatus(word: WorkDerivedStatusWord): TaskStatus {
       return "waiting_approval";
     case "等你回复":
       return "waiting_user";
-    case "等子任务":
+    case "调度中":
     case "运行中":
       return "running";
     case "排队":
@@ -4146,7 +4148,7 @@ export function deriveWorkStatus(
     return "等你回复";
   }
   if (hasWaitingChild) {
-    return "等子任务";
+    return "调度中";
   }
   if (hasRunning) {
     return "运行中";
@@ -4412,7 +4414,7 @@ function resolveWaitingChildLabelForWork(
       names.push(clean);
     }
   }
-  return names.length > 0 ? `等子任务 · ${names.slice(0, 2).join("、")}` : "等子任务";
+  return names.length > 0 ? `调度中 · ${names.slice(0, 2).join("、")}` : "调度中";
 }
 
 function pickRepresentativeRoundTask(
@@ -5096,7 +5098,7 @@ export function buildEffectiveWorksView(
         roundToWorkId.get(e.ownerRef.id) ??
         (worksById.has(e.ownerRef.id) ? e.ownerRef.id : null);
     }
-    if (e.statusWord === "等子任务" || e.waitingOn.length > 0) {
+    if (e.statusWord === "调度中" || e.waitingOn.length > 0) {
       e.waitingChildLabel = resolveWaitingChildLabelForWork(
         e.waitingOn,
         worksById,
@@ -5310,6 +5312,9 @@ export interface CardTaskRowModel {
   nativeActivity: NativeActivityRecord | null;
   nativeParallelHidden: boolean;
   etaSummaryText: string | null;
+  isOverdue?: boolean;
+  overrunText?: string | null;
+  deadlineAt?: string | null;
   costSummaryText: string | null;
 }
 
@@ -5491,6 +5496,7 @@ export function buildCardTaskRowModel(
   options?: {
     isUnread?: boolean;
     hasChildren?: boolean;
+    hasActiveChildren?: boolean;
     childCount?: number;
     rosterEntries?: readonly RosterEntry[];
     state?: HubState;
@@ -5657,11 +5663,14 @@ export function buildCardTaskRowModel(
     (task.sub_state === "waiting_child" ||
       (Array.isArray(task.waiting_on) && task.waiting_on.length > 0))
       ? Array.isArray(task.waiting_on) && task.waiting_on.length > 0
-        ? `等子任务 · ${task.waiting_on.slice(0, 2).join("、")}`
-        : "等子任务"
+        ? `调度中 · ${task.waiting_on.slice(0, 2).join("、")}`
+        : "调度中"
       : null;
 
-  const etaInfo = computeTaskEtaStatus(task, nowMs);
+  const etaInfo = computeTaskEtaStatus(task, nowMs, undefined, {
+    hasActiveChildren:
+      options?.hasActiveChildren ?? hasActiveChildTask(task, null, null),
+  });
   const directUsageCost =
     typeof task.usage?.cost_usd === "number" &&
     Number.isFinite(task.usage.cost_usd) &&
@@ -5752,6 +5761,14 @@ export function buildCardTaskRowModel(
     nativeActivity: task.native_activity ?? null,
     nativeParallelHidden: roundsSummary[0].nativeParallelHidden,
     etaSummaryText: etaInfo.etaSummaryText,
+    isOverdue: etaInfo.isOverdue,
+    overrunText: etaInfo.isOverdue
+      ? `+${formatCompactEtaDuration(etaInfo.overrunMs / 1000)}`
+      : null,
+    deadlineAt:
+      typeof task.deadline_at === "string" && task.deadline_at.trim()
+        ? task.deadline_at.trim()
+        : null,
     costSummaryText: directUsageCost,
   };
 }
@@ -6379,7 +6396,7 @@ function getMonitorTaskDisplay(
     eff === "running" &&
     (sub === "waiting_child" || (Array.isArray(waitingOn) && waitingOn.length > 0))
   ) {
-    return { iconKey: "running", label: "等子任务", tone: "info" };
+    return { iconKey: "running", label: "调度中", tone: "info" };
   }
   switch (eff) {
     case "waiting_approval":
@@ -6452,10 +6469,41 @@ export interface TaskEtaStatus {
   extensionsCount: number;
 }
 
+function hasActiveChildTask(
+  task: TaskRecord,
+  children?: readonly OwnershipTaskNode[] | null,
+  tasksById?: ReadonlyMap<string, TaskRecord> | null
+): boolean {
+  if (Array.isArray(children) && children.length > 0) {
+    for (const ch of children) {
+      if (isActiveTaskStatus(getEffectiveTaskStatus(ch.task))) {
+        return true;
+      }
+    }
+  }
+  if (Array.isArray(task.waiting_on) && task.waiting_on.length > 0) {
+    if (!tasksById) {
+      return true;
+    }
+    for (const wid of task.waiting_on) {
+      const target = tasksById.get(String(wid || "").trim());
+      if (!target || isActiveTaskStatus(getEffectiveTaskStatus(target))) {
+        return true;
+      }
+    }
+  }
+  const sub = typeof task.sub_state === "string" ? task.sub_state.trim() : "";
+  if (sub === "waiting_child" && isActiveTaskStatus(getEffectiveTaskStatus(task))) {
+    return true;
+  }
+  return false;
+}
+
 export function computeTaskEtaStatus(
   task: TaskRecord,
   nowMs: number,
-  lastWriteMs?: number | null
+  lastWriteMs?: number | null,
+  options?: { hasActiveChildren?: boolean }
 ): TaskEtaStatus {
   const etaSec =
     typeof task.eta_s === "number" &&
@@ -6506,8 +6554,15 @@ export function computeTaskEtaStatus(
     typeof lastWriteMs === "number" && Number.isFinite(lastWriteMs)
       ? lastWriteMs
       : startMs;
+  const waitingOnActiveChild = Boolean(
+    options?.hasActiveChildren ||
+      (task.status === "running" &&
+        (task.sub_state === "waiting_child" ||
+          (Array.isArray(task.waiting_on) && task.waiting_on.length > 0)))
+  );
   const suspectedStall = Boolean(
     task.status === "running" &&
+      !waitingOnActiveChild &&
       refMs !== null &&
       nowMs - refMs >= stallThresholdMs
   );
@@ -6673,6 +6728,10 @@ export interface MonitorQuotaWindowModel {
   usedPercent: number | null;
   usedPercentText: string;
   resetTimeText: string;
+  elapsedPercent?: number | null;
+  resetsAtMs?: number | null;
+  forecastExhaustAtMs?: number | null;
+  forecastText?: string | null;
   isWarn: boolean;
   ariaLabel: string;
 }
@@ -6797,6 +6856,7 @@ export interface MonitorTimelineRoundSegment {
   suspectedStall: boolean;
   usage: MonitorTaskUsageDisplay | null;
   consumption: TimelineConsumption;
+  heatProfile?: MonitorTimelineHeatProfile | null;
   tooltip: string;
 }
 
@@ -7038,6 +7098,14 @@ export interface MonitorCardGroupModel {
   totalCount: number;
 }
 
+export interface RunningBreakdown {
+  conversations: number;
+  commanders: number;
+  workers: number;
+  roundtables: number;
+  overdue: number;
+}
+
 export interface MonitorViewModel {
   ownership: OwnershipModel;
   cardGroups: MonitorCardGroupModel[];
@@ -7046,6 +7114,7 @@ export interface MonitorViewModel {
   runningGroups: MonitorRunningGroupModel[];
   runningCount: number;
   queuedCount: number;
+  runningBreakdown: RunningBreakdown;
   finishedGroups: MonitorFinishedGroupModel[];
   finishedRows: MonitorTaskRowModel[];
   finishedCount: number;
@@ -8244,9 +8313,50 @@ export function partitionCardTaskTrees(
   };
 }
 
-const MONITOR_ATTENTION_PRIORITY: Partial<Record<TaskStatus, number>> = {
+export type AlertKind =
+  | "waiting_approval"
+  | "waiting_user"
+  | "failed"
+  | "overdue"
+  | "suspectedStall";
+
+export const ALERT_PRIORITY: Record<AlertKind, number> = {
   waiting_approval: 0,
   waiting_user: 1,
+  failed: 2,
+  overdue: 3,
+  suspectedStall: 4,
+};
+
+export function classifyTaskAlertKind(
+  task: Pick<TaskRecord, "status" | "sub_state">,
+  flags?: { isOverdue?: boolean; suspectedStall?: boolean }
+): AlertKind | null {
+  const eff = getEffectiveTaskStatus(task);
+  if (eff === "waiting_approval") return "waiting_approval";
+  if (eff === "waiting_user") return "waiting_user";
+  if (eff === "failed") return "failed";
+  if (flags?.isOverdue) return "overdue";
+  if (flags?.suspectedStall) return "suspectedStall";
+  return null;
+}
+
+export function compareAlertPriority(
+  a: { kind: AlertKind; timestampMs?: number | null },
+  b: { kind: AlertKind; timestampMs?: number | null }
+): number {
+  const pa = ALERT_PRIORITY[a.kind] ?? 99;
+  const pb = ALERT_PRIORITY[b.kind] ?? 99;
+  if (pa !== pb) {
+    return pa - pb;
+  }
+  return (b.timestampMs ?? 0) - (a.timestampMs ?? 0);
+}
+
+const MONITOR_ATTENTION_PRIORITY: Partial<Record<TaskStatus, number>> = {
+  waiting_approval: ALERT_PRIORITY.waiting_approval,
+  waiting_user: ALERT_PRIORITY.waiting_user,
+  failed: ALERT_PRIORITY.failed,
 };
 
 function compareMonitorTasksByIsoNewest(
@@ -10040,16 +10150,63 @@ function buildQuotaWindowModel(
     resetTimeText = raw.resets_at.trim();
   }
 
+  let elapsedPercent: number | null = null;
+  if (resetMs !== null) {
+    const rawWinMin =
+      typeof raw.window_minutes === "number" &&
+      Number.isFinite(raw.window_minutes) &&
+      raw.window_minutes > 0
+        ? raw.window_minutes
+        : isWeekly
+        ? 7 * 24 * 60
+        : 5 * 60;
+    const winMs = rawWinMin * 60_000;
+    const frac = 1 - (resetMs - nowMs) / winMs;
+    elapsedPercent = Math.max(0, Math.min(100, Math.round(frac * 100)));
+  }
+
+  let forecastExhaustAtMs: number | null = null;
+  let forecastText: string | null = null;
+  const rawForecast =
+    raw.forecast && typeof raw.forecast === "object"
+      ? (raw.forecast as Record<string, unknown>)
+      : null;
+  if (rawForecast && resetMs !== null && usedPct < 100) {
+    const exMs = parseQuotaTimestampMs(rawForecast.exhaust_at_iso);
+    if (exMs !== null && exMs > nowMs && exMs < resetMs - 60_000) {
+      forecastExhaustAtMs = exMs;
+      const exDate = new Date(exMs);
+      const nowDate = new Date(nowMs);
+      const hhmm = formatLocalHHMM(exMs);
+      const dayDiff = Math.floor(
+        (Date.UTC(exDate.getFullYear(), exDate.getMonth(), exDate.getDate()) -
+          Date.UTC(nowDate.getFullYear(), nowDate.getMonth(), nowDate.getDate())) /
+          86_400_000
+      );
+      if (dayDiff === 0) {
+        forecastText = `预计今日 ${hhmm} 用完`;
+      } else if (dayDiff === 1) {
+        forecastText = `预计明日 ${hhmm} 用完`;
+      } else {
+        forecastText = `预计 ${exDate.getMonth() + 1}.${exDate.getDate()} ${hhmm} 用完`;
+      }
+    }
+  }
+
   const usedPercentText = `${Number.isInteger(usedPct) ? usedPct : usedPct.toFixed(1)}%`;
   const isWarn = usedPct >= 80;
   const ariaLabel = `${isWeekly ? "7 天" : "5 小时"}已用 ${usedPercentText}${
     resetTimeText ? `，${resetTimeText} 重置` : ""
-  }`;
+  }${forecastText ? `，${forecastText}` : ""}`;
   return {
     available: true,
     usedPercent: usedPct,
     usedPercentText,
     resetTimeText,
+    elapsedPercent,
+    resetsAtMs: resetMs,
+    forecastExhaustAtMs,
+    forecastText,
     isWarn,
     ariaLabel,
   };
@@ -10796,6 +10953,7 @@ export function buildMonitorTimelineViewModel(
       });
 
       const segments: MonitorTimelineRoundSegment[] = [];
+      const segTaskIdBySegId = new Map<string, string>();
       for (let rIdx = 0; rIdx < roundsList.length; rIdx++) {
         const r = roundsList[rIdx];
         const rTid = (r.task_id || r.round_id).trim();
@@ -10869,7 +11027,13 @@ export function buildMonitorTimelineViewModel(
           roundConsumptionById.get(rTid) ?? resolveRoundUsage(rTask, rawDurMs, usageSnapshot);
         const rCli = normalizeUsageCliName(rTask.cli);
         const lastWriteMs = taskLastWriteMsById?.get(rTask.task_id) ?? null;
-        const rEta = computeTaskEtaStatus(rTask, nowMs, lastWriteMs);
+        const rEta = computeTaskEtaStatus(rTask, nowMs, lastWriteMs, {
+          hasActiveChildren: hasActiveChildTask(
+            rTask,
+            node.children,
+            ownership.allTasksById
+          ),
+        });
         const rActive = isActiveTaskStatus(rEffStatus);
         const deadlineMs = rEta.deadlineMs;
         const deadlineInWindow =
@@ -10963,8 +11127,10 @@ export function buildMonitorTimelineViewModel(
           }
         }
 
+        const segId = `${workId}:${r.round_id}`;
+        segTaskIdBySegId.set(segId, rTid);
         segments.push({
-          segmentId: `${workId}:${r.round_id}`,
+          segmentId: segId,
           roundId: r.round_id,
           workId,
           roundIndex: r.round_index || rIdx + 1,
@@ -11037,7 +11203,13 @@ export function buildMonitorTimelineViewModel(
         const effWorkStatus = getEffectiveTaskStatus(task);
         const workUsage = buildTaskUsageDisplay(task, usageSnapshot);
         const lastWriteMs = taskLastWriteMsById?.get(task.task_id) ?? null;
-        const eta = computeTaskEtaStatus(task, nowMs, lastWriteMs);
+        const eta = computeTaskEtaStatus(task, nowMs, lastWriteMs, {
+          hasActiveChildren: hasActiveChildTask(
+            task,
+            node.children,
+            ownership.allTasksById
+          ),
+        });
         const inbox = computeTaskInboxSummary(task, nowMs);
         const isActive = isActiveTaskStatus(effWorkStatus);
         const deadlineTimeLabel =
@@ -11102,56 +11274,176 @@ export function buildMonitorTimelineViewModel(
         const endFrac = lastSeg.endFrac;
         const widthFrac = Math.max(0, endFrac - startFrac);
 
-        // V93: attach timestamped rate buckets from backfilled task records for graphic timeline rendering
-        let taskHeatProfile: MonitorTimelineHeatProfile | null = null;
-        if (segments.length === 1 && usageSnapshot && usageSnapshot.ok) {
-          const snapT = usageSnapshot.tasks?.[firstSeg.roundId] ?? usageSnapshot.tasks?.[task.task_id];
-          if (snapT) {
-            const prefField: "buckets_1m" | "buckets_5m" | "buckets_15m" =
-              hours === 1 ? "buckets_1m" : hours === 24 ? "buckets_15m" : "buckets_5m";
-            let chosenStep = hours === 1 ? 60 : hours === 24 ? 900 : 300;
-            let rawTaskBuckets = snapT[prefField];
+        const buildTaskHeatProfileForSegment = (
+          segTaskId: string,
+          segRoundId: string,
+          segCli: string,
+          segVisualKind: MonitorTimelineRoundSegment["visualKind"],
+          segClippedStartMs: number,
+          segClippedEndMs: number,
+          segCons: TimelineConsumption,
+          fallbackWt: number,
+          fallbackUsd: number | null
+        ): MonitorTimelineHeatProfile | null => {
+          if (segVisualKind === "queued" || !usageSnapshot || !usageSnapshot.ok) {
+            return null;
+          }
+          const snapT =
+            usageSnapshot.tasks?.[segTaskId] ?? usageSnapshot.tasks?.[segRoundId];
+          if (!snapT) {
+            return null;
+          }
+          let chosenStep = hours === 1 ? 60 : hours === 24 ? 900 : 300;
+          let rawTaskBuckets =
+            hours === 1
+              ? snapT.buckets_1m
+              : hours === 24
+              ? snapT.buckets_15m
+              : snapT.buckets_5m;
+          if (hours === 1) {
+            if (
+              (!Array.isArray(rawTaskBuckets) || rawTaskBuckets.length === 0) &&
+              Array.isArray(snapT.buckets_5m) &&
+              snapT.buckets_5m.length > 0
+            ) {
+              rawTaskBuckets = snapT.buckets_5m;
+              chosenStep = 300;
+            }
+          } else if (hours === 6) {
             if (
               (!Array.isArray(rawTaskBuckets) || rawTaskBuckets.length < 2) &&
               Array.isArray(snapT.buckets_1m) &&
-              snapT.buckets_1m.length >= 2
+              (snapT.buckets_1m.length >= 2 ||
+                ((!Array.isArray(rawTaskBuckets) || rawTaskBuckets.length === 0) &&
+                  snapT.buckets_1m.length > 0))
             ) {
               rawTaskBuckets = snapT.buckets_1m;
               chosenStep = 60;
             }
-            if (Array.isArray(rawTaskBuckets) && rawTaskBuckets.length > 0) {
-              const tVis: Array<[number, number, number | null, TimelineRateLevel]> = [];
-              const stepMinT = chosenStep / 60;
-              for (const tb of rawTaskBuckets) {
-                if (!Array.isArray(tb) || tb.length < 2) {
-                  continue;
-                }
-                const bStartMs = Number(tb[0]) * 1000;
-                const bEndMs = bStartMs + chosenStep * 1000;
-                const wt = Number(tb[1]) || 0;
-                const usd = typeof tb[2] === "number" && Number.isFinite(tb[2]) ? tb[2] : null;
-                if (wt <= 0 || bEndMs <= firstSeg.clippedStartMs || bStartMs >= firstSeg.clippedEndMs) {
-                  continue;
-                }
-                tVis.push([Number(tb[0]), wt, usd, rateToHeatLevel(wt / stepMinT, false)]);
-              }
-              if (tVis.length > 0) {
-                taskHeatProfile = {
-                  sessionKey: `task:${task.task_id}`,
-                  cli,
-                  profileRevision: `bf_${task.task_id}_${chosenStep}_${tVis.length}`,
-                  coverage: "complete",
-                  bucketStepSec: chosenStep,
-                  buckets: tVis,
-                  totalWeightedTokens: ownWtSum,
-                  totalCostUsd: ownHasMeasured && ownAllPriced ? Math.round(ownUsdSum * 1e8) / 1e8 : null,
-                  weightSource: firstSeg.consumption?.weightSource ?? "default_weights",
-                  quotaPctPer1mWt: firstSeg.consumption?.quotaPctPer1mWt ?? null,
-                  quotaCalibrationUnit: firstSeg.consumption?.quotaCalibrationUnit ?? null,
-                  quotaKPerUnit: firstSeg.consumption?.quotaKPerUnit ?? null,
-                  quotaFallbackReason: firstSeg.consumption?.quotaFallbackReason ?? null,
-                };
-              }
+          } else if (hours === 24) {
+            if (
+              (!Array.isArray(rawTaskBuckets) || rawTaskBuckets.length < 2) &&
+              Array.isArray(snapT.buckets_5m) &&
+              (snapT.buckets_5m.length >= 2 ||
+                ((!Array.isArray(rawTaskBuckets) || rawTaskBuckets.length === 0) &&
+                  snapT.buckets_5m.length > 0))
+            ) {
+              rawTaskBuckets = snapT.buckets_5m;
+              chosenStep = 300;
+            }
+            if (
+              (!Array.isArray(rawTaskBuckets) || rawTaskBuckets.length < 2) &&
+              Array.isArray(snapT.buckets_1m) &&
+              (snapT.buckets_1m.length >= 2 ||
+                ((!Array.isArray(rawTaskBuckets) || rawTaskBuckets.length === 0) &&
+                  snapT.buckets_1m.length > 0))
+            ) {
+              rawTaskBuckets = snapT.buckets_1m;
+              chosenStep = 60;
+            }
+          }
+          if (!Array.isArray(rawTaskBuckets) || rawTaskBuckets.length === 0) {
+            return null;
+          }
+          const tVis: Array<[number, number, number | null, TimelineRateLevel]> = [];
+          const stepMinT = chosenStep / 60;
+          let visWtSum = 0;
+          let lastBucketTs = 0;
+          for (const tb of rawTaskBuckets) {
+            if (!Array.isArray(tb) || tb.length < 2) {
+              continue;
+            }
+            const bTsSec = Number(tb[0]);
+            const bStartMs = bTsSec * 1000;
+            const bEndMs = bStartMs + chosenStep * 1000;
+            const wt = Number(tb[1]) || 0;
+            const usd =
+              typeof tb[2] === "number" && Number.isFinite(tb[2]) ? tb[2] : null;
+            if (
+              wt <= 0 ||
+              bEndMs <= segClippedStartMs ||
+              bStartMs >= segClippedEndMs
+            ) {
+              continue;
+            }
+            visWtSum += wt;
+            if (bTsSec > lastBucketTs) {
+              lastBucketTs = bTsSec;
+            }
+            tVis.push([bTsSec, wt, usd, rateToHeatLevel(wt / stepMinT, false)]);
+          }
+          if (tVis.length === 0) {
+            return null;
+          }
+          const snapRev =
+            typeof snapT.profile_revision === "string" && snapT.profile_revision.trim()
+              ? snapT.profile_revision.trim()
+              : null;
+          const profileRevision = snapRev
+            ? `tk_${snapRev}_${chosenStep}_${tVis.length}`
+            : `tk_${segTaskId}_${chosenStep}_${tVis.length}_${lastBucketTs}_${Math.round(visWtSum)}`;
+          const covRaw =
+            typeof snapT.bucket_coverage === "string" && snapT.bucket_coverage.trim()
+              ? snapT.bucket_coverage.trim()
+              : snapT.in_progress || segCons.quality === "partial"
+              ? "partial"
+              : "complete";
+          return {
+            sessionKey: `task:${segTaskId}`,
+            cli: segCli,
+            profileRevision,
+            coverage: covRaw,
+            bucketStepSec: chosenStep,
+            buckets: tVis,
+            totalWeightedTokens:
+              typeof segCons.weightedTokens === "number" && Number.isFinite(segCons.weightedTokens)
+                ? segCons.weightedTokens
+                : fallbackWt > 0
+                ? fallbackWt
+                : Math.round(visWtSum * 100) / 100,
+            totalCostUsd:
+              segCons.priced && segCons.costUsd !== null
+                ? segCons.costUsd
+                : fallbackUsd,
+            weightSource: segCons.weightSource ?? "default_weights",
+            quotaPctPer1mWt: segCons.quotaPctPer1mWt ?? null,
+            quotaCalibrationUnit: segCons.quotaCalibrationUnit ?? null,
+            quotaKPerUnit: segCons.quotaKPerUnit ?? null,
+            quotaFallbackReason: segCons.quotaFallbackReason ?? null,
+          };
+        };
+
+        // Attach incremental/backfilled per-minute buckets for both single-round and multi-round tasks.
+        let taskHeatProfile: MonitorTimelineHeatProfile | null = null;
+        if (segments.length === 1) {
+          const singleTid = segTaskIdBySegId.get(firstSeg.segmentId) || task.task_id;
+          taskHeatProfile = buildTaskHeatProfileForSegment(
+            singleTid,
+            firstSeg.roundId,
+            cli,
+            firstSeg.visualKind,
+            firstSeg.clippedStartMs,
+            firstSeg.clippedEndMs,
+            firstSeg.consumption,
+            ownWtSum,
+            ownHasMeasured && ownAllPriced ? Math.round(ownUsdSum * 1e8) / 1e8 : null
+          );
+        } else {
+          for (const seg of segments) {
+            const segTid = segTaskIdBySegId.get(seg.segmentId) || seg.roundId;
+            const segHp = buildTaskHeatProfileForSegment(
+              segTid,
+              seg.roundId,
+              seg.cli || cli,
+              seg.visualKind,
+              seg.clippedStartMs,
+              seg.clippedEndMs,
+              seg.consumption,
+              seg.consumption?.weightedTokens ?? 0,
+              seg.consumption?.priced ? seg.consumption.costUsd : null
+            );
+            if (segHp) {
+              seg.heatProfile = segHp;
             }
           }
         }
@@ -12098,7 +12390,13 @@ function enrichTaskRowFromOwnership(
   const etaSourceTask =
     (execRound ? ownership.allTasksById.get(execRound.taskId) : undefined) ??
     oNode.task;
-  const workEta = computeTaskEtaStatus(etaSourceTask, nowMs);
+  const workEta = computeTaskEtaStatus(etaSourceTask, nowMs, undefined, {
+    hasActiveChildren: hasActiveChildTask(
+      etaSourceTask,
+      oNode.children,
+      ownership.allTasksById
+    ),
+  });
   row.etaSummaryText = workEta.etaSummaryText ?? row.etaSummaryText;
 
   let totalCostUsd = 0;
@@ -12165,6 +12463,11 @@ function buildMonitorTaskRow(
   const base = buildCardTaskRowModel(task, context.cardGroupId ?? "", context.nowMs, {
     isUnread: effUnread,
     hasChildren: context.hasChildren,
+    hasActiveChildren: hasActiveChildTask(
+      task,
+      oNode?.children,
+      context.allTasksById
+    ),
     childCount: context.childCount,
     rosterEntries: context.rosterEntries,
     state: context.ownership?.sourceState,
@@ -12228,7 +12531,13 @@ function buildMonitorTaskRow(
     (policyDeniedDeepLink ? "权限被策略拒绝" : null);
   const usage = buildTaskUsageDisplay(task, context.usageSnapshot);
   const lastWriteMs = context.taskLastWriteMsById?.get(task.task_id) ?? null;
-  const eta = computeTaskEtaStatus(task, context.nowMs, lastWriteMs);
+  const eta = computeTaskEtaStatus(task, context.nowMs, lastWriteMs, {
+    hasActiveChildren: hasActiveChildTask(
+      task,
+      oNode?.children,
+      context.allTasksById
+    ),
+  });
   const overrunText = eta.isOverdue
     ? `+${formatCompactEtaDuration(eta.overrunMs / 1000)}`
     : null;
@@ -13272,6 +13581,74 @@ export function buildMonitorViewModel(
     errorMessage: options?.quotaErrorMessage,
   });
 
+  const countedConvKeys = new Set<string>();
+  let runningConversations = 0;
+  for (const cg of cardGroups) {
+    for (const cv of cg.conversations) {
+      if (countedConvKeys.has(cv.sessionKey)) continue;
+      countedConvKeys.add(cv.sessionKey);
+      if (cv.ownStatusKind === "running") {
+        runningConversations += 1;
+      }
+    }
+  }
+  const countedTaskIds = new Set<string>();
+  let runningCommanders = 0;
+  let runningWorkers = 0;
+  let overdueCount = 0;
+  const visitRunningBreakdownTree = (nodes: readonly MonitorTaskTreeNode[]): void => {
+    for (const nd of nodes) {
+      const r = nd.row;
+      if (!countedTaskIds.has(r.taskId)) {
+        countedTaskIds.add(r.taskId);
+        if (r.status === "running") {
+          const isCmd =
+            r.role === "commander" ||
+            nd.children.length > 0 ||
+            Boolean(r.waitingChildLabel);
+          if (isCmd) {
+            runningCommanders += 1;
+          } else {
+            runningWorkers += 1;
+          }
+        }
+        if (isActiveTaskStatus(r.status) && r.isOverdue) {
+          overdueCount += 1;
+        }
+      }
+      if (nd.children.length > 0) {
+        visitRunningBreakdownTree(nd.children);
+      }
+    }
+  };
+  for (const rg of runningGroups) {
+    visitRunningBreakdownTree(rg.taskTree);
+  }
+  const TERMINAL_RT = new Set([
+    "finished",
+    "stopped",
+    "completed",
+    "cancelled",
+    "failed",
+    "closed",
+    "ended",
+  ]);
+  let runningRoundtables = 0;
+  for (const rt of Object.values(state.roundtables ?? {})) {
+    if (!rt) continue;
+    const st = String(rt.status ?? "").trim().toLowerCase();
+    if (!TERMINAL_RT.has(st) && !rt.ended_at) {
+      runningRoundtables += 1;
+    }
+  }
+  const runningBreakdown: RunningBreakdown = {
+    conversations: runningConversations,
+    commanders: runningCommanders,
+    workers: runningWorkers,
+    roundtables: runningRoundtables,
+    overdue: overdueCount,
+  };
+
   return {
     ownership,
     cardGroups,
@@ -13280,6 +13657,7 @@ export function buildMonitorViewModel(
     runningGroups,
     runningCount,
     queuedCount,
+    runningBreakdown,
     finishedGroups,
     finishedRows,
     finishedCount,

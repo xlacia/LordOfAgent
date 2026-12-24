@@ -43,7 +43,7 @@ You do **not** need a source checkout to install or run LordOfAgent.
    - Every apply self-tests the Python `>= 3.11` interpreter and target hook shims (`--self-test`) before touching any file, backs up existing configs, preserves third-party hooks, and records ownership in `config/hooks-install.json`.
    - **Codex users**: open an interactive Codex terminal and run `/hooks` once to trust the installed hook entries (untrusted Codex hooks mark Hooks readiness as `needs_attention`).
 4. **Open a Hub Terminal & Stage Context Between Conversations**
-   - Click a CLI chip in the sidebar's **新建** bar (or run **`LordOfAgent: ＋ 新终端`**) to launch a tracked VS Code integrated terminal.
+   - Click a CLI icon under **新建自由 CLI** at the bottom of the sidebar, use a card's `＋` menu, or run **`LordOfAgent: ＋ 新终端`** to launch a tracked VS Code integrated terminal.
    - **Quick stage (`→ <cli>`)**: clicking **`→ <cli>`** on a source row immediately stages the latest completed full turn verbatim for the target's next prompt (no extra modal). To pick specific turns, add evidence files, or preview before staging, press `Ctrl+Alt+H` (**附加会话上下文**).
    - Staging queues context for the target's **next prompt** without injecting keystrokes: the confirmation and the card's **待附** row tell you the next step (`下次你在 <cli> 里发消息时会自动附上，直接去 <cli> 提问即可`) with a **`去 <cli>`** button to jump straight to that terminal.
    - At claim time, hooks verify the live reporting process's observed home and account against the staged target; mismatches block injection and require explicit human reconfirmation.
@@ -201,7 +201,7 @@ python3 -S "$HOME/Library/Application Support/LordOfAgent/runtime/core/hub.py" c
 - `LordOfAgent: 附加会话上下文` (`Ctrl+Alt+H`): Preview and stage selected turns from another session for the target's next prompt.
 - `LordOfAgent: 跳转到下一个待处理` (`Ctrl+Alt+J`): Jump to the next pending approval or unseen reply.
 - `LordOfAgent: ＋ 新终端`: Launch a Hub-tracked VS Code integrated terminal (installed CLIs listed first).
-- `LordOfAgent: 打开监视窗`: Open the standalone Monitor window (main-conversation replies highlight in subtle yellow until focused).
+- `LordOfAgent: 打开监视窗`: Open the standalone Monitor window (shared time axis; unread replies stay marked in gold until opened).
 - `LordOfAgent: 打开设置`: Configure policy, roster, execution paths, privacy, retention, hooks, and statusline.
 - `LordOfAgent: 环境与版本诊断 (doctor)`: Per-area readiness check (`interactive`, `hooks`, `delegation`, `usage`).
 - `LordOfAgent: 清理所有集成`: Inventory and safely remove owned LordOfAgent integrations across current and recorded homes.

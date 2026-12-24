@@ -2,7 +2,14 @@
 
 ## 0.9.3 — first public preview (Windows)
 
-0.9.3 (2026-12-23): first-run readiness, roundtable host relay with budgets, usage backfill and unified accounting, ownership-verified cleanup.
+0.9.3 (2026-12-24): new sidebar and monitor, first-run readiness, roundtable host relay with budgets, usage backfill and unified accounting, ownership-verified cleanup.
+
+**Interface**
+- New default style 总谱 for the sidebar and the monitor: names on the left, one shared time axis on the right, with usage curves, dispatches, relays and roundtables on it. A compact single-column style (紧凑) can be chosen in Settings.
+- Opening an item shows what was last said, extracted from local transcripts by fixed rules without model calls.
+- Conversations also show as running while the CLI animates its terminal title (Claude Code, Codex), which covers turns the CLI starts itself.
+- Cards fold at once and save in the background; a failed save restores the card with a notice.
+- Running counts separate conversations, commanders and workers; items that need the user are ordered by urgency.
 
 **First run**
 - Finds Python >= 3.11 through `py -3`, `py -0p`, `py -3.x` and `PATH`; an explicitly configured but invalid interpreter is reported, never silently replaced.

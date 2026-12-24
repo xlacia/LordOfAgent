@@ -1671,7 +1671,7 @@ try {
         $cachedVal = Get-PropValue -Obj $rawUsageObj -Names @('cached_input_tokens', 'cache_read_tokens', 'cache_read_input_tokens', 'cached_input', 'cached')
         $writeVal = Get-PropValue -Obj $rawUsageObj -Names @('cache_write_tokens', 'cache_write_input_tokens', 'cache_creation_input_tokens', 'cache_write')
         $outVal = Get-PropValue -Obj $rawUsageObj -Names @('output_tokens', 'output', 'completion_tokens')
-        $reasonVal = Get-PropValue -Obj $rawUsageObj -Names @('reasoning_output_tokens', 'reasoning_tokens', 'thoughts_tokens', 'reasoning')
+        $reasonVal = Get-PropValue -Obj $rawUsageObj -Names @('reasoning_output_tokens', 'reasoning_tokens', 'thoughts_tokens', 'thinking_tokens', 'reasoning')
         $rawTotalVal = Get-PropValue -Obj $rawUsageObj -Names @('total_tokens', 'total')
         $hasObservedUsage = (
             ($null -ne $rawUsageObj) -and (
@@ -1684,18 +1684,9 @@ try {
         $writeTok = Get-NonNegInt $writeVal
         $outTok = Get-NonNegInt $outVal
         $reasonTok = Get-NonNegInt $reasonVal
-        $rawTotalTok = Get-NonNegInt $rawTotalVal
 
-        $uncachedIn = if (
-            $cachedTok -gt 0 -and
-            $rawTotalTok -gt 0 -and
-            ($rawIn + $writeTok + $outTok) -eq $rawTotalTok -and
-            ($rawIn + $cachedTok + $writeTok + $outTok) -ne $rawTotalTok
-        ) {
-            [long][Math]::Max(0, $rawIn - $cachedTok)
-        } else {
-            $rawIn
-        }
+        # agy reports input_tokens without cache reads, and total_tokens leaves the cache out as well.
+        $uncachedIn = $rawIn
         $totalTok = $uncachedIn + $cachedTok + $writeTok + $outTok
 
         $usageJsonPath = $null

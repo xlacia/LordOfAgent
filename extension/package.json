@@ -276,6 +276,19 @@
           "scope": "application",
           "default": "",
           "description": "Local LordOfAgent source checkout path used by 'LordOfAgent: 热更新' (for example C:\\path\\to\\LordOfAgent)."
+        },
+        "lordOfAgent.uiStyle": {
+          "type": "string",
+          "default": "score",
+          "enum": [
+            "score",
+            "merged"
+          ],
+          "enumDescriptions": [
+            "总谱（共用时间轴、山形曲线、平级对话与轨迹）",
+            "紧凑（单列紧凑布局、时间线与状态树）"
+          ],
+          "description": "Visual style for LordOfAgent Monitor and Sidebar webviews (score = 总谱, merged = 紧凑)."
         }
       }
     }

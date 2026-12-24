@@ -2471,10 +2471,12 @@ export interface TaskUsageRecord {
   usage_available?: boolean;
   usage_status?: string | null;
   usage_label?: string | null;
-  /** Compact sparse per-task rate buckets from transcript backfill: [bucket_start_sec, weighted_tokens, usd_or_null] */
+  /** Compact sparse per-task rate buckets from transcript ingestion/backfill: [bucket_start_sec, weighted_tokens, usd_or_null] */
   buckets_1m?: Array<[number, number, number | null]>;
   buckets_5m?: Array<[number, number, number | null]>;
   buckets_15m?: Array<[number, number, number | null]>;
+  bucket_coverage?: string | null;
+  profile_revision?: string | null;
   weekly_share_pct: number | null;
   weekly_share_status?: string | null;
   weekly_share_reason?: string | null;
@@ -2589,6 +2591,7 @@ export interface UsageSnapshotSuccessResult {
   main_sessions?: Record<string, MainSessionRateProfile>;
   tasks: Record<string, TaskUsageRecord>;
   works?: Record<string, TaskUsageRecord>;
+  task_ingest_stats?: Record<string, unknown>;
   pricing: {
     schemaVersion: number;
     pricing_revision?: string;

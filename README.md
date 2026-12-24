@@ -81,14 +81,17 @@ npm run package
 
 - **Cards & Tracked VS Code Integrated Terminals**
   - Organize multi-CLI conversations into task cards in the sidebar.
-  - Launch tracked VS Code integrated terminals (`＋ 新终端` or CLI chips), group terminals of a card in a shared floating VS Code window, and focus or resume sessions with a double-click.
+  - Launch tracked VS Code integrated terminals (the card's `＋` menu, the CLI icons under **新建自由 CLI**, or `＋ 新终端`), group terminals of a card in a shared floating VS Code window, and focus or resume sessions with a double-click.
   - Stage visible turns between conversations (`→ <cli>` one-click latest turn, or `Ctrl+Alt+H` to pick turns, attach files, and preview budgets) so context attaches cleanly to the target's next prompt without injecting raw keystrokes.
 - **Background Delegation & `--isolate`**
   - Dispatch detached Codex or `agy` workers and commanders via `hub delegate` or the sidebar (`＋ 委派` / `＋ Commander`), track multi-round work trees, queue follow-ups, send mid-run inbox messages, and enforce ETA/deadline checks.
   - Use `--isolate` to run a worker in an isolated workspace copy (`.work/loa_isolated/<task_id>/`) with an automatic change manifest (`isolation_manifest.json`).
   - Enable `agyIsolation` to separate headless `agy` background history from your interactive `agy` home via an allowlist-only sync.
-- **Floating Monitor Window**
-  - Open **`LordOfAgent: 打开监视窗`** for a dedicated floating overview grouped into **需要你处理** (approvals & prompts), **运行中** (card-grouped work trees with waterfall timelines), and collapsed **已完成** folds, with shared persistent unread tracking, subtle main-conversation reply highlights, and optional Windows taskbar flash.
+- **Sidebar & Floating Monitor**
+  - The sidebar lists every card, its conversations, and the background work each conversation dispatched. The `＋` on a card opens a new CLI, adds an existing conversation, delegates work, or starts a roundtable.
+  - **`LordOfAgent: 打开监视窗`** opens the monitor: names on the left, one shared time axis on the right (3, 8 or 24 hours), a vertical line for now, and expected end times beyond it. Usage curves, dispatches, relays and roundtables sit on the same axis; conversations without activity in the window fold away.
+  - Click an item to read what was last said in place: the latest reply and its open question, a worker's progress or conclusion, a roundtable's agreed points and reservations. These excerpts come from local transcripts by fixed rules, without model calls. Double-click a conversation to jump to its terminal.
+  - Items that need you come first (approvals, failures, unread replies, overdue work), with optional Windows taskbar flash. Two styles are available in Settings: **总谱** (default) and **紧凑** (single column).
 - **Usage & Cost Tracking**
   - Captures per-task token and model usage directly from CLI outputs (no full-history scans), supports fail-open Claude statusLine relay and per-`(cli, home)` account partitioning, and computes cost estimates against local `config/pricing.json` with optional community LiteLLM price updates.
 - **Read-Only Conversation Read (`hub conversation`)**
@@ -123,6 +126,7 @@ npm run package
 - **Exact files read & opt-in account usage probes**:
   - Fresh installs default to `capture.scope = "managed"`, `storePromptBodies = false`, `storeToolOutput = false`, `telemetry = false`, `privacy.readAccountUsageFiles = false`, and `privacy.autoAgyUsageProbes = false`. Unmanaged CLI sessions are ignored on the hook fast path with zero state writes.
   - With default privacy settings (`readAccountUsageFiles = false`), usage accounting reads only `<task_dir>/usage.json` and direct verified managed transcript paths (`task.transcript_path`, managed `session.transcript_path`, and direct managed `agy` log paths) — **zero broad recursive directory enumeration** runs under CLI session homes.
+  - The sidebar and the monitor read the transcripts of tracked sessions and tasks to show the last prompt, replies and progress. For Codex they also list the folder of the known rollout file to find parts of the same session. The excerpts stay in memory and on screen.
   - Broad filename discovery under Codex `sessions/` (budgeted) and newest rollout tail quota reads run **only** when `privacy.readAccountUsageFiles = true`. Automatic `agy usage --json` probes run **only** when `privacy.autoAgyUsageProbes = true` or on manual refresh.
 - **Network traffic**: **Nothing is sent anywhere except your official CLIs and the optional public LiteLLM model price list** (`raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json`, controlled by `pricing.autoFetchLiteLLM`, used strictly on demand when an active model lacks a local price or the local table is older than 30 days). Local edits in `config/pricing.json` always take precedence.
 - **Retention, cleanup exclusions & roundtable purge**:

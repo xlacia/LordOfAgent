@@ -38,6 +38,7 @@ Select subordinate and reviewer targets from `defaults` or `entries` returned by
 ## Dispatch & Work Wait Loop (Windows PowerShell)
 
 1. Write self-contained briefs to workspace files (`--brief-file`).
+   - **Conclusion first, in the user's language**: every brief (worker, reviewer, commander, follow-up) must require the final message to open with one or two plain sentences, in the language the user speaks, giving the outcome, the key number, and what is left or failed. No heading, path, hash, or job ID in those sentences; details follow after a blank line. LordOfAgent shows exactly this opening to the user.
 2. Before each dispatch, estimate the stage duration from its scope (for example `15m`, `45m`, `2h`, `1h30m`) and pass `--eta <duration>` to `hub delegate --eta` (returns `{work_id, round_id, task_id, card_id, ...}`):
    ```powershell
    & $LoaPy -S $LoaHub delegate --to <target> `

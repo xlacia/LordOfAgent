@@ -49,19 +49,28 @@ LITELLM_FETCH_TIMEOUT_SECONDS = 10.0
 
 CODEX_MAIN_INGEST_FRESHNESS_SECONDS = 600.0
 CODEX_MAIN_CHUNK_BYTES = 65536
-CODEX_MAIN_BASELINE_TAIL_BYTES = 1048576
-CODEX_MAIN_MAX_SESSION_BYTES = 1048576
-CODEX_MAIN_MAX_CYCLE_BYTES = 4194304
+CODEX_MAIN_BASELINE_TAIL_BYTES = 33554432
+CODEX_MAIN_MAX_SESSION_BYTES = 33554432
+CODEX_MAIN_MAX_CYCLE_BYTES = 33554432
 CODEX_MAIN_MAX_LINE_BYTES = 262144
 CODEX_MAIN_REVISIT_CLOSED_SECONDS = 900.0
 CODEX_MAIN_LOCK_STALE_SECONDS = 120.0
 
 AGY_MAIN_INGEST_FRESHNESS_SECONDS = 600.0
 AGY_MAIN_CHUNK_BYTES = 65536
-AGY_MAIN_BASELINE_TAIL_BYTES = 1048576
-AGY_MAIN_MAX_SESSION_BYTES = 1048576
-AGY_MAIN_MAX_CYCLE_BYTES = 4194304
+AGY_MAIN_BASELINE_TAIL_BYTES = 33554432
+AGY_MAIN_MAX_SESSION_BYTES = 33554432
+AGY_MAIN_MAX_CYCLE_BYTES = 33554432
 AGY_MAIN_MAX_LINE_BYTES = 262144
+
+TASK_INGEST_RETENTION_SECONDS = 86400.0
+TASK_INGEST_CHUNK_BYTES = 65536
+TASK_INGEST_BASELINE_TAIL_BYTES = 33554432
+TASK_INGEST_MAX_SESSION_BYTES = 33554432
+TASK_INGEST_MAX_CYCLE_BYTES = 33554432
+TASK_INGEST_MAX_LINE_BYTES = 262144
+TASK_INGEST_MAX_SESSIONS_PER_CYCLE = 16
+TASK_INGEST_MAX_STEP_SIGS = 32
 
 _ACTIVE_MAIN_SESSION_STATUSES: frozenset[str] = frozenset(
     (
@@ -1988,7 +1997,8 @@ def parse_codex_rollout_tokens(
             step_split: dict[str, int] | None = None
             if tot_tup is not None:
                 if prev_tot is None:
-                    step_split = _codex_split_uncached(*tot_tup)
+                    # A forked transcript opens with the parent's total; the step is last_token_usage
+                    step_split = _codex_split_uncached(*(last_tup if last_tup is not None else tot_tup))
                 else:
                     deltas = tuple(tot_tup[i] - prev_tot[i] for i in range(5))
                     if deltas[0] >= 0 and deltas[1] >= 0 and deltas[2] >= 0 and deltas[3] >= 0:
@@ -2230,17 +2240,8 @@ def _extract_agy_planner_step(
         else rec.get("cache_creation_input_tokens")
     )
     out = _nonneg_int(rec.get("output_tokens"))
-    total_tok = _nonneg_int(rec.get("total_tokens"))
-
-    if (
-        cached > 0
-        and total_tok > 0
-        and (raw_in + write + out) == total_tok
-        and (raw_in + cached + write + out) != total_tok
-    ):
-        uncached_in = max(0, raw_in - cached)
-    else:
-        uncached_in = raw_in
+    # agy reports input_tokens without cache reads, and total_tokens leaves the cache out as well.
+    uncached_in = raw_in
 
     step_total = uncached_in + cached + write + out
     if step_total <= 0:
@@ -5132,11 +5133,13 @@ def _spawn_agy_background_refresh(
     cmd = [
         sys.executable,
         "-S",
-        str(Path(__file__).resolve()),
+        # usage.py uses relative imports, so the child must enter through hub.py.
+        str(Path(__file__).resolve().parent.parent / "hub.py"),
         "--state-dir",
         str(state_dir),
         "--config-dir",
         str(cfg_dir),
+        "usage",
         "refresh-agy",
     ]
     child_env = dict(env)
@@ -5801,11 +5804,11 @@ def _stream_backfill_file(
             continue
         s_ts = s_dt.timestamp()
         e_ts = max(s_ts, e_dt.timestamp()) if e_dt is not None else None
-        fb_m = trec.get("model") or (
+        fb_m = (
             trec.get("target_snapshot", {}).get("resolvedModel")
             if isinstance(trec.get("target_snapshot"), Mapping)
             else None
-        )
+        ) or trec.get("model")
         raw_wins.append(
             {
                 "tid": tid,
@@ -5986,7 +5989,9 @@ def _stream_backfill_file(
                         step_split: dict[str, int] | None = None
                         if tot_tup is not None:
                             if prev_tot is None:
-                                step_split = _codex_split_uncached(*tot_tup)
+                                step_split = _codex_split_uncached(
+                                    *(last_tup if last_tup is not None else tot_tup)
+                                )
                             else:
                                 diffs = tuple(tot_tup[i] - prev_tot[i] for i in range(5))
                                 if diffs[0] >= 0 and diffs[1] >= 0 and diffs[2] >= 0 and diffs[3] >= 0:
@@ -7763,8 +7768,13 @@ def _collect_task_exclusion_windows(
         s_dt = _parse_timestamp(trec.get("started_at"))
         if s_dt is None:
             continue
-        e_dt = _parse_timestamp(trec.get("ended_at") or trec.get("updated_at"))
-        win = (s_dt.timestamp() - 1.0, (e_dt.timestamp() if e_dt is not None else now_sec) + 2.0)
+        t_status = str(trec.get("status") or "").strip().lower()
+        if t_status in ("running", "waiting_approval", "waiting_user"):
+            win_end = now_sec + 2.0
+        else:
+            e_dt = _parse_timestamp(trec.get("ended_at") or trec.get("updated_at"))
+            win_end = (e_dt.timestamp() if e_dt is not None else now_sec) + 2.0
+        win = (s_dt.timestamp() - 1.0, max(s_dt.timestamp(), win_end))
         if sk_s:
             wins_by_skey.setdefault(sk_s, []).append(win)
         if nsid_s:
@@ -7799,6 +7809,237 @@ def _session_has_human_interactive_activity(
     return False
 
 
+def _load_rate_cursors_doc(cursors_path: Path) -> dict[str, Any]:
+    """Load rates/<cli>/<h16>/cursors.json preserving both main-session and task-session sections."""
+    doc: dict[str, Any] = {
+        "schemaVersion": 1,
+        "last_ingest_at": None,
+        "rr_idx": 0,
+        "sessions": {},
+        "task_rr_idx": 0,
+        "task_sessions": {},
+    }
+    if cursors_path.is_file():
+        _, parsed_c, err_c = _read_json_dict_optional(cursors_path)
+        if err_c is None and isinstance(parsed_c, Mapping):
+            doc["last_ingest_at"] = parsed_c.get("last_ingest_at")
+            doc["rr_idx"] = int(parsed_c.get("rr_idx") or 0)
+            doc["sessions"] = (
+                dict(parsed_c.get("sessions") or {})
+                if isinstance(parsed_c.get("sessions"), Mapping)
+                else {}
+            )
+            doc["task_rr_idx"] = int(parsed_c.get("task_rr_idx") or 0)
+            doc["task_sessions"] = (
+                dict(parsed_c.get("task_sessions") or {})
+                if isinstance(parsed_c.get("task_sessions"), Mapping)
+                else {}
+            )
+    return doc
+
+
+def _read_transcript_incremental_chunk(
+    tpath: Path,
+    cur: Mapping[str, Any],
+    *,
+    max_baseline_bytes: int,
+    max_session_bytes: int,
+    chunk_bytes: int,
+    max_line_bytes: int,
+    remaining_global: int,
+) -> dict[str, Any] | None:
+    """Bounded incremental file reader shared by main-session and task-session ingesters.
+
+    Verifies file identity (head_sha16 + tail_sha16 at prev_offset), skips unchanged files with
+    zero opens, reads only completed newline-terminated lines from prev_offset (or a bounded tail
+    on first attach/resync), and returns updated cursor metadata + raw lines.
+    """
+    try:
+        st = tpath.stat()
+        file_size = int(st.st_size)
+        mtime_ns = int(st.st_mtime_ns)
+    except OSError:
+        return None
+
+    prev_offset = int(cur.get("offset") or 0)
+    prev_path = str(cur.get("transcript_path") or "")
+    same_path = prev_path == str(tpath)
+    prev_file_size = (
+        int(cur["file_size"]) if cur.get("file_size") is not None else prev_offset
+    )
+
+    if (
+        same_path
+        and cur.get("offset") is not None
+        and not bool(cur.get("truncated_by_budget"))
+        and file_size == prev_file_size
+        and prev_offset <= file_size
+        and int(cur.get("file_mtime_ns") or -1) == mtime_ns
+    ):
+        return {
+            "unchanged": True,
+            "file_size": file_size,
+            "mtime_ns": mtime_ns,
+            "new_offset": prev_offset,
+            "bytes_read": 0,
+            "lines": [],
+        }
+
+    try:
+        with open(tpath, "rb") as fh:
+            head_bytes = fh.read(min(1024, file_size))
+            head_len = len(head_bytes)
+            head_sha = hashlib.sha256(head_bytes).hexdigest()[:16]
+
+            prev_head_sha = str(cur.get("head_sha16") or "")
+            head_mismatch = False
+            if prev_head_sha:
+                prev_head_len = (
+                    int(cur["head_len"])
+                    if cur.get("head_len") is not None
+                    else min(1024, prev_file_size)
+                )
+                if prev_head_len > head_len:
+                    head_mismatch = True
+                else:
+                    check_head_sha = (
+                        head_sha
+                        if prev_head_len == head_len
+                        else hashlib.sha256(head_bytes[:prev_head_len]).hexdigest()[:16]
+                    )
+                    head_mismatch = check_head_sha != prev_head_sha
+
+            need_resync = (
+                (not same_path)
+                or cur.get("offset") is None
+                or file_size < prev_offset
+                or head_mismatch
+            )
+            if not need_resync and prev_offset > 0 and cur.get("tail_sha16"):
+                check_len = min(256, prev_offset)
+                fh.seek(prev_offset - check_len, os.SEEK_SET)
+                tail_check = fh.read(check_len)
+                if hashlib.sha256(tail_check).hexdigest()[:16] != cur.get("tail_sha16"):
+                    need_resync = True
+
+            oversized_unterminated = False
+            truncated_by_budget = False
+            read_start = 0
+
+            if need_resync:
+                read_cap = min(max_baseline_bytes, remaining_global, file_size)
+                read_start = max(0, file_size - read_cap)
+                fh.seek(read_start, os.SEEK_SET)
+                chunks: list[bytes] = []
+                to_go = file_size - read_start
+                while to_go > 0:
+                    chunk = fh.read(min(chunk_bytes, to_go))
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+                    to_go -= len(chunk)
+                raw = b"".join(chunks)
+                last_nl = raw.rfind(b"\n")
+                if last_nl == -1:
+                    new_offset = read_start
+                    lines: list[bytes] = []
+                else:
+                    complete_buf = raw[: last_nl + 1]
+                    new_offset = read_start + len(complete_buf)
+                    if read_start > 0:
+                        first_nl = complete_buf.find(b"\n")
+                        complete_buf = complete_buf[first_nl + 1 :] if first_nl != -1 else b""
+                    lines = complete_buf.splitlines()
+            else:
+                avail = max(0, file_size - prev_offset)
+                budget = min(max_session_bytes, remaining_global, avail)
+                if budget <= 0:
+                    return {
+                        "unchanged": False,
+                        "skipped_no_budget": True,
+                        "file_size": file_size,
+                        "mtime_ns": mtime_ns,
+                        "new_offset": prev_offset,
+                        "bytes_read": 0,
+                        "lines": [],
+                    }
+                read_start = prev_offset
+                fh.seek(prev_offset, os.SEEK_SET)
+                chunks = []
+                to_go = budget
+                while to_go > 0:
+                    chunk = fh.read(min(chunk_bytes, to_go))
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+                    to_go -= len(chunk)
+                raw = b"".join(chunks)
+                last_nl = raw.rfind(b"\n")
+                if last_nl == -1:
+                    if len(raw) >= max_line_bytes:
+                        new_offset = prev_offset + len(raw)
+                        oversized_unterminated = True
+                    else:
+                        new_offset = prev_offset
+                    lines = []
+                else:
+                    complete_buf = raw[: last_nl + 1]
+                    new_offset = prev_offset + len(complete_buf)
+                    lines = complete_buf.splitlines()
+                truncated_by_budget = new_offset < file_size and budget < avail
+
+            if new_offset > 0:
+                tlen = min(256, new_offset)
+                fh.seek(new_offset - tlen, os.SEEK_SET)
+                tail_sha = hashlib.sha256(fh.read(tlen)).hexdigest()[:16]
+            else:
+                tail_sha = ""
+    except OSError:
+        return None
+
+    return {
+        "unchanged": False,
+        "skipped_no_budget": False,
+        "need_resync": need_resync,
+        "read_start": read_start,
+        "file_size": file_size,
+        "mtime_ns": mtime_ns,
+        "new_offset": new_offset,
+        "head_sha16": head_sha,
+        "head_len": head_len,
+        "tail_sha16": tail_sha,
+        "bytes_read": len(raw),
+        "lines": lines,
+        "oversized_unterminated": oversized_unterminated,
+        "truncated_by_budget": truncated_by_budget,
+    }
+
+
+def _codex_lines_have_token_count(lines: Sequence[bytes]) -> bool:
+    """True when any line is a token_count event carrying usage.
+
+    Codex writes a `token_usage_record` and a `token_count` event for the same response, so the
+    records are only a fallback for transcripts that have no token_count usage at all.
+    """
+    for raw_line in lines:
+        if b'"token_count"' not in raw_line or b"_token_usage" not in raw_line:
+            continue
+        try:
+            rec = json.loads(raw_line.decode("utf-8", errors="replace"))
+        except json.JSONDecodeError:
+            continue
+        payload = rec.get("payload") if isinstance(rec, Mapping) else None
+        if not isinstance(payload, Mapping) or payload.get("type") != "token_count":
+            continue
+        info = payload.get("info")
+        if isinstance(info, Mapping) and (
+            _codex_raw_usage_tuple(info.get("total_token_usage")) is not None
+            or _codex_raw_usage_tuple(info.get("last_token_usage")) is not None
+        ):
+            return True
+    return False
+
+
 def _parse_codex_incremental_lines(
     lines: Sequence[bytes],
     *,
@@ -7811,10 +8052,15 @@ def _parse_codex_incremental_lines(
     cut_cycle: float,
     default_ts: float,
     exclude_windows: Sequence[tuple[float, float]] | None = None,
+    read_start_zero: bool = False,
+    has_token_count: bool = False,
 ) -> dict[str, Any]:
     """Process completed Codex rollout JSONL lines into weighted-token/USD deltas with bounded memory."""
     cur_model = active_model
     cur_cum = list(prev_cum) if isinstance(prev_cum, list) and len(prev_cum) == 5 else None
+    use_records = not (has_token_count or _codex_lines_have_token_count(lines))
+    # A running total built from records alone already holds the response the next token_count reports
+    total_from_records = cur_cum is not None and not has_token_count
     delta_wt = 0.0
     delta_usd = 0.0
     all_priced = True
@@ -7863,14 +8109,23 @@ def _parse_codex_incremental_lines(
             tot_tup = _codex_raw_usage_tuple(info.get("total_token_usage"))
             last_tup = _codex_raw_usage_tuple(info.get("last_token_usage"))
             if tot_tup is not None:
-                if cur_cum is None:
-                    # Establish baseline without crediting pre-cursor cumulative history
+                if total_from_records:
+                    total_from_records = False
                     cur_cum = list(tot_tup)
                     prev_ts = ev_ts
-                    if ev_ts > last_event_ts:
-                        last_event_ts = ev_ts
                     continue
-                diffs = [tot_tup[i] - cur_cum[i] for i in range(5)]
+                if cur_cum is None:
+                    # Establish baseline without crediting pre-cursor cumulative history; from the
+                    # start of a file the first step itself (last_token_usage) is still new usage.
+                    cur_cum = list(tot_tup)
+                    if not read_start_zero or last_tup is None:
+                        prev_ts = ev_ts
+                        if ev_ts > last_event_ts:
+                            last_event_ts = ev_ts
+                        continue
+                    diffs = list(last_tup)
+                else:
+                    diffs = [tot_tup[i] - cur_cum[i] for i in range(5)]
                 if diffs[0] == 0 and diffs[1] == 0 and diffs[2] == 0 and diffs[3] == 0:
                     continue
                 if diffs[0] >= 0 and diffs[1] >= 0 and diffs[2] >= 0 and diffs[3] >= 0:
@@ -7884,10 +8139,14 @@ def _parse_codex_incremental_lines(
                     continue
             elif last_tup is not None:
                 step_split = _codex_split_uncached(*last_tup)
-        elif rtype == "token_usage_record":
+        elif rtype == "token_usage_record" and use_records:
             u_tup = _codex_raw_usage_tuple(payload.get("usage"))
             if u_tup is not None:
                 step_split = _codex_split_uncached(*u_tup)
+                if cur_cum is not None or read_start_zero:
+                    # Keep the running total in step, so a later token_count adds nothing twice
+                    base = cur_cum if cur_cum is not None else [0, 0, 0, 0, 0]
+                    cur_cum = [base[i] + u_tup[i] for i in range(5)]
 
         if step_split is None or step_split["total"] <= 0:
             continue
@@ -7938,6 +8197,7 @@ def _parse_codex_incremental_lines(
         "oversized_skipped": oversized_skipped,
         "discontinuity": discontinuity,
         "last_event_ts": last_event_ts,
+        "has_token_count": not use_records,
     }
 
 
@@ -7959,7 +8219,7 @@ def _ingest_codex_main_sessions(
     Reads ONLY recorded transcript_path for eligible interactive sessions (including
     card-member / terminal-bound interactive sessions that also had tasks resumed into them,
     subtracting task intervals to avoid double-counting), enforcing 600s freshness,
-    non-blocking per-account lock, 64 KiB chunks, <=1 MiB/session, <=4 MiB/cycle.
+    non-blocking per-account lock, 64 KiB chunks, <=32 MiB per cycle.
     """
     stats = {
         "sessions_considered": 0,
@@ -8073,18 +8333,7 @@ def _ingest_codex_main_sessions(
     cursors_path = cx_dir / "cursors.json"
     lock_path = cx_dir / "ingest.lock"
 
-    state_doc: dict[str, Any] = {"schemaVersion": 1, "last_ingest_at": None, "rr_idx": 0, "sessions": {}}
-    if cursors_path.is_file():
-        _, parsed_c, err_c = _read_json_dict_optional(cursors_path)
-        if err_c is None and isinstance(parsed_c, Mapping):
-            state_doc = {
-                "schemaVersion": 1,
-                "last_ingest_at": parsed_c.get("last_ingest_at"),
-                "rr_idx": int(parsed_c.get("rr_idx") or 0),
-                "sessions": dict(parsed_c.get("sessions") or {})
-                if isinstance(parsed_c.get("sessions"), Mapping)
-                else {},
-            }
+    state_doc = _load_rate_cursors_doc(cursors_path)
 
     saved_sessions: dict[str, dict[str, Any]] = state_doc["sessions"]
     last_ingest_dt = _parse_timestamp(state_doc.get("last_ingest_at"))
@@ -8156,7 +8405,15 @@ def _ingest_codex_main_sessions(
         remaining_global = CODEX_MAIN_MAX_CYCLE_BYTES
         n_el = len(eligible)
         start_idx = int(state_doc.get("rr_idx") or 0) % n_el
-        ordered = eligible[start_idx:] + eligible[:start_idx]
+        ordered = []
+        for item in eligible[start_idx:] + eligible[:start_idx]:
+            # Every codex resume continues in a new rollout file: finish the previous one first,
+            # or whatever it gained since the last cycle is never counted.
+            prev = saved_sessions.get(item[0])
+            old = str(prev.get("transcript_path") or "") if isinstance(prev, Mapping) else ""
+            if old and old != str(item[2]) and prev.get("offset") is not None and Path(old).is_file():
+                ordered.append((item[0], item[1], Path(old), False, item[4]))
+            ordered.append(item)
         processed_count = 0
 
         for skey, srec, tpath, recently_closed, excl_wins in ordered:
@@ -8175,30 +8432,31 @@ def _ingest_codex_main_sessions(
             if remaining_global <= 0:
                 break
 
-            try:
-                st = tpath.stat()
-                file_size = int(st.st_size)
-                mtime_ns = int(st.st_mtime_ns)
-            except OSError:
+            chunk_res = _read_transcript_incremental_chunk(
+                tpath,
+                cur,
+                max_baseline_bytes=CODEX_MAIN_BASELINE_TAIL_BYTES,
+                max_session_bytes=CODEX_MAIN_MAX_SESSION_BYTES,
+                chunk_bytes=CODEX_MAIN_CHUNK_BYTES,
+                max_line_bytes=CODEX_MAIN_MAX_LINE_BYTES,
+                remaining_global=remaining_global,
+            )
+            if chunk_res is None:
                 continue
 
             cur.pop("missing", None)
-            prev_offset = int(cur.get("offset") or 0)
-            prev_path = str(cur.get("transcript_path") or "")
-            same_path = prev_path == str(tpath)
-
-            # Fast no-change check
-            if (
-                same_path
-                and cur.get("offset") is not None
-                and file_size == prev_offset
-                and int(cur.get("file_mtime_ns") or -1) == mtime_ns
-            ):
+            if chunk_res.get("unchanged"):
                 if recently_closed:
                     cur["closed_revisited"] = True
                     saved_sessions[skey] = cur
                 processed_count += 1
                 continue
+            if chunk_res.get("skipped_no_budget"):
+                continue
+
+            stats["bytes_read"] += int(chunk_res["bytes_read"])
+            remaining_global -= int(chunk_res["bytes_read"])
+            stats["sessions_read"] += 1
 
             b1m_map: dict[int, list[float]] = {
                 int(k): [float(v[0]), float(v[1])]
@@ -8211,159 +8469,71 @@ def _ingest_codex_main_sessions(
                 if int(k) + 3600 >= cut_cycle and isinstance(v, list) and len(v) >= 2
             }
 
-            try:
-                with open(tpath, "rb") as fh:
-                    head_bytes = fh.read(min(1024, file_size))
-                    head_sha = hashlib.sha256(head_bytes).hexdigest()[:16]
+            need_resync = bool(chunk_res["need_resync"])
+            read_start = int(chunk_res["read_start"])
+            new_offset = int(chunk_res["new_offset"])
+            file_size = int(chunk_res["file_size"])
 
-                    need_resync = (
-                        (not same_path)
-                        or cur.get("offset") is None
-                        or file_size < prev_offset
-                        or (cur.get("head_sha16") and cur.get("head_sha16") != head_sha)
-                    )
-                    if not need_resync and prev_offset > 0 and cur.get("tail_sha16"):
-                        check_len = min(256, prev_offset)
-                        fh.seek(prev_offset - check_len, os.SEEK_SET)
-                        tail_check = fh.read(check_len)
-                        if hashlib.sha256(tail_check).hexdigest()[:16] != cur.get("tail_sha16"):
-                            need_resync = True
+            parsed = _parse_codex_incremental_lines(
+                chunk_res["lines"],
+                active_model=(
+                    (srec.get("model") if isinstance(srec.get("model"), str) else None)
+                    if need_resync
+                    else (cur.get("last_model") or (srec.get("model") if isinstance(srec.get("model"), str) else None))
+                ),
+                prev_cum=None if need_resync else cur.get("last_cum_tokens"),
+                pricing=pricing,
+                buckets_1m=b1m_map,
+                cycle_hourly=cyc_map,
+                cut_24h=cut_24h,
+                cut_cycle=cut_cycle,
+                default_ts=now_sec,
+                exclude_windows=excl_wins,
+                read_start_zero=(read_start == 0 and need_resync),
+                has_token_count=(not need_resync and bool(cur.get("has_token_count"))),
+            )
+            cur["has_token_count"] = bool(parsed["has_token_count"])
+            if need_resync:
+                cur["coverage"] = (
+                    "complete"
+                    if (read_start == 0 and not parsed["oversized_skipped"] and not parsed["discontinuity"])
+                    else "partial"
+                )
+            elif (
+                parsed["oversized_skipped"]
+                or parsed["discontinuity"]
+                or chunk_res["oversized_unterminated"]
+                or chunk_res["truncated_by_budget"]
+            ):
+                cur["coverage"] = "partial"
+            elif "coverage" not in cur:
+                cur["coverage"] = "complete"
+            cur["last_cum_tokens"] = parsed["cum"]
+            cur["last_model"] = parsed["model"]
+            prev_wt = float(cur.get("total_wt") or 0.0)
+            cur["total_wt"] = round(prev_wt + parsed["delta_wt"], 4)
+            if parsed["saw_usage"]:
+                prev_priced = bool(cur.get("priced_all", True)) if (prev_wt > 0 or (need_resync and float(cur.get("total_wt") or 0.0) > 0)) else True
+                cur["priced_all"] = prev_priced and parsed["all_priced"]
+                cur["total_usd"] = round(float(cur.get("total_usd") or 0.0) + parsed["delta_usd"], 8)
+            if parsed["last_event_ts"] > float(cur.get("last_event_ts") or 0.0):
+                cur["last_event_ts"] = parsed["last_event_ts"]
 
-                    if need_resync:
-                        read_cap = min(CODEX_MAIN_BASELINE_TAIL_BYTES, remaining_global, file_size)
-                        read_start = max(0, file_size - read_cap)
-                        fh.seek(read_start, os.SEEK_SET)
-                        chunks: list[bytes] = []
-                        to_go = file_size - read_start
-                        while to_go > 0:
-                            chunk = fh.read(min(CODEX_MAIN_CHUNK_BYTES, to_go))
-                            if not chunk:
-                                break
-                            chunks.append(chunk)
-                            to_go -= len(chunk)
-                        raw = b"".join(chunks)
-                        stats["bytes_read"] += len(raw)
-                        remaining_global -= len(raw)
-                        stats["sessions_read"] += 1
-
-                        # Only consume up to the last completed newline
-                        last_nl = raw.rfind(b"\n")
-                        if last_nl == -1:
-                            new_offset = read_start
-                            lines = []
-                        else:
-                            complete_buf = raw[: last_nl + 1]
-                            new_offset = read_start + len(complete_buf)
-                            if read_start > 0:
-                                first_nl = complete_buf.find(b"\n")
-                                complete_buf = complete_buf[first_nl + 1 :] if first_nl != -1 else b""
-                            lines = complete_buf.splitlines()
-
-                        parsed = _parse_codex_incremental_lines(
-                            lines,
-                            active_model=srec.get("model") if isinstance(srec.get("model"), str) else None,
-                            prev_cum=None,
-                            pricing=pricing,
-                            buckets_1m=b1m_map,
-                            cycle_hourly=cyc_map,
-                            cut_24h=cut_24h,
-                            cut_cycle=cut_cycle,
-                            default_ts=now_sec,
-                            exclude_windows=excl_wins,
-                        )
-                        cov = "complete" if (read_start == 0 and not parsed["oversized_skipped"] and not parsed["discontinuity"]) else "partial"
-                        cur["coverage"] = cov
-                        cur["last_cum_tokens"] = parsed["cum"]
-                        cur["last_model"] = parsed["model"]
-                        cur["total_wt"] = round(float(cur.get("total_wt") or 0.0) + parsed["delta_wt"], 4)
-                        if parsed["saw_usage"]:
-                            prev_priced = bool(cur.get("priced_all", True)) if float(cur.get("total_wt") or 0.0) > 0 else True
-                            cur["priced_all"] = prev_priced and parsed["all_priced"]
-                            cur["total_usd"] = round(float(cur.get("total_usd") or 0.0) + parsed["delta_usd"], 8)
-                        if parsed["last_event_ts"] > float(cur.get("last_event_ts") or 0.0):
-                            cur["last_event_ts"] = parsed["last_event_ts"]
-                    else:
-                        budget = min(CODEX_MAIN_MAX_SESSION_BYTES, remaining_global, max(0, file_size - prev_offset))
-                        if budget <= 0:
-                            continue
-                        fh.seek(prev_offset, os.SEEK_SET)
-                        chunks = []
-                        to_go = budget
-                        while to_go > 0:
-                            chunk = fh.read(min(CODEX_MAIN_CHUNK_BYTES, to_go))
-                            if not chunk:
-                                break
-                            chunks.append(chunk)
-                            to_go -= len(chunk)
-                        raw = b"".join(chunks)
-                        stats["bytes_read"] += len(raw)
-                        remaining_global -= len(raw)
-                        stats["sessions_read"] += 1
-
-                        last_nl = raw.rfind(b"\n")
-                        if last_nl == -1:
-                            # Incomplete trailing line (or single oversized line > budget)
-                            if len(raw) >= CODEX_MAIN_MAX_LINE_BYTES:
-                                new_offset = prev_offset + len(raw)
-                                cur["coverage"] = "partial"
-                            else:
-                                new_offset = prev_offset
-                            lines = []
-                        else:
-                            complete_buf = raw[: last_nl + 1]
-                            new_offset = prev_offset + len(complete_buf)
-                            lines = complete_buf.splitlines()
-
-                        parsed = _parse_codex_incremental_lines(
-                            lines,
-                            active_model=cur.get("last_model") or (srec.get("model") if isinstance(srec.get("model"), str) else None),
-                            prev_cum=cur.get("last_cum_tokens"),
-                            pricing=pricing,
-                            buckets_1m=b1m_map,
-                            cycle_hourly=cyc_map,
-                            cut_24h=cut_24h,
-                            cut_cycle=cut_cycle,
-                            default_ts=now_sec,
-                            exclude_windows=excl_wins,
-                        )
-                        if parsed["oversized_skipped"] or parsed["discontinuity"] or (new_offset < file_size and budget == CODEX_MAIN_MAX_SESSION_BYTES):
-                            cur["coverage"] = "partial"
-                        elif "coverage" not in cur:
-                            cur["coverage"] = "complete"
-                        cur["last_cum_tokens"] = parsed["cum"]
-                        cur["last_model"] = parsed["model"]
-                        prev_wt = float(cur.get("total_wt") or 0.0)
-                        cur["total_wt"] = round(prev_wt + parsed["delta_wt"], 4)
-                        if parsed["saw_usage"]:
-                            prev_priced = bool(cur.get("priced_all", True)) if prev_wt > 0 else True
-                            cur["priced_all"] = prev_priced and parsed["all_priced"]
-                            cur["total_usd"] = round(float(cur.get("total_usd") or 0.0) + parsed["delta_usd"], 8)
-                        if parsed["last_event_ts"] > float(cur.get("last_event_ts") or 0.0):
-                            cur["last_event_ts"] = parsed["last_event_ts"]
-
-                    # Record continuity tail hash at new_offset
-                    if new_offset > 0:
-                        tlen = min(256, new_offset)
-                        fh.seek(new_offset - tlen, os.SEEK_SET)
-                        tail_sha = hashlib.sha256(fh.read(tlen)).hexdigest()[:16]
-                    else:
-                        tail_sha = ""
-
-                    cur["transcript_path"] = str(tpath)
-                    cur["file_size"] = file_size
-                    cur["file_mtime_ns"] = mtime_ns
-                    cur["offset"] = new_offset
-                    cur["head_sha16"] = head_sha
-                    cur["tail_sha16"] = tail_sha
-                    cur["buckets_1m"] = {str(k): [round(v[0], 4), round(v[1], 8)] for k, v in b1m_map.items()}
-                    cur["cycle_hourly"] = {str(k): [round(v[0], 4), round(v[1], 8)] for k, v in cyc_map.items()}
-                    cur["updated_at"] = _to_utc_iso(now_dt)
-                    if recently_closed and new_offset >= file_size:
-                        cur["closed_revisited"] = True
-                    saved_sessions[skey] = cur
-                    processed_count += 1
-            except OSError:
-                continue
+            cur["transcript_path"] = str(tpath)
+            cur["file_size"] = file_size
+            cur["file_mtime_ns"] = int(chunk_res["mtime_ns"])
+            cur["offset"] = new_offset
+            cur["head_sha16"] = chunk_res["head_sha16"]
+            cur["head_len"] = int(chunk_res["head_len"])
+            cur["tail_sha16"] = chunk_res["tail_sha16"]
+            cur["truncated_by_budget"] = bool(chunk_res["truncated_by_budget"])
+            cur["buckets_1m"] = {str(k): [round(v[0], 4), round(v[1], 8)] for k, v in b1m_map.items()}
+            cur["cycle_hourly"] = {str(k): [round(v[0], 4), round(v[1], 8)] for k, v in cyc_map.items()}
+            cur["updated_at"] = _to_utc_iso(now_dt)
+            if recently_closed and new_offset >= file_size:
+                cur["closed_revisited"] = True
+            saved_sessions[skey] = cur
+            processed_count += 1
 
         # Prune stale cursor entries older than 8 days
         for old_sk in list(saved_sessions.keys()):
@@ -8495,8 +8665,8 @@ def _ingest_agy_main_sessions(
     """Bounded incremental agy interactive main-session transcript ingestion (V93).
 
     Mirrors _ingest_codex_main_sessions: 600s freshness, non-blocking per-account lock,
-    64 KiB chunks, 1 MiB tail baseline on first observation/resync, <=1 MiB/session,
-    <=4 MiB/cycle, strict account/home filtering, and task-window subtraction.
+    64 KiB chunks, bounded tail baseline on first observation/resync, <=32 MiB per cycle,
+    strict account/home filtering, and task-window subtraction.
     """
     stats = {
         "sessions_considered": 0,
@@ -8629,18 +8799,7 @@ def _ingest_agy_main_sessions(
     cursors_path = ag_dir / "cursors.json"
     lock_path = ag_dir / "ingest.lock"
 
-    state_doc: dict[str, Any] = {"schemaVersion": 1, "last_ingest_at": None, "rr_idx": 0, "sessions": {}}
-    if cursors_path.is_file():
-        _, parsed_c, err_c = _read_json_dict_optional(cursors_path)
-        if err_c is None and isinstance(parsed_c, Mapping):
-            state_doc = {
-                "schemaVersion": 1,
-                "last_ingest_at": parsed_c.get("last_ingest_at"),
-                "rr_idx": int(parsed_c.get("rr_idx") or 0),
-                "sessions": dict(parsed_c.get("sessions") or {})
-                if isinstance(parsed_c.get("sessions"), Mapping)
-                else {},
-            }
+    state_doc = _load_rate_cursors_doc(cursors_path)
 
     saved_sessions: dict[str, dict[str, Any]] = state_doc["sessions"]
     last_ingest_dt = _parse_timestamp(state_doc.get("last_ingest_at"))
@@ -8745,29 +8904,31 @@ def _ingest_agy_main_sessions(
             if remaining_global <= 0:
                 break
 
-            try:
-                st = tpath.stat()
-                file_size = int(st.st_size)
-                mtime_ns = int(st.st_mtime_ns)
-            except OSError:
+            chunk_res = _read_transcript_incremental_chunk(
+                tpath,
+                cur,
+                max_baseline_bytes=AGY_MAIN_BASELINE_TAIL_BYTES,
+                max_session_bytes=AGY_MAIN_MAX_SESSION_BYTES,
+                chunk_bytes=AGY_MAIN_CHUNK_BYTES,
+                max_line_bytes=AGY_MAIN_MAX_LINE_BYTES,
+                remaining_global=remaining_global,
+            )
+            if chunk_res is None:
                 continue
 
             cur.pop("missing", None)
-            prev_offset = int(cur.get("offset") or 0)
-            prev_path = str(cur.get("transcript_path") or "")
-            same_path = prev_path == str(tpath)
-
-            if (
-                same_path
-                and cur.get("offset") is not None
-                and file_size == prev_offset
-                and int(cur.get("file_mtime_ns") or -1) == mtime_ns
-            ):
+            if chunk_res.get("unchanged"):
                 if recently_closed:
                     cur["closed_revisited"] = True
                     saved_sessions[skey] = cur
                 processed_count += 1
                 continue
+            if chunk_res.get("skipped_no_budget"):
+                continue
+
+            stats["bytes_read"] += int(chunk_res["bytes_read"])
+            remaining_global -= int(chunk_res["bytes_read"])
+            stats["sessions_read"] += 1
 
             b1m_map: dict[int, list[float]] = {
                 int(k): [float(v[0]), float(v[1])]
@@ -8790,154 +8951,62 @@ def _ingest_agy_main_sessions(
                 else (extra_model if isinstance(extra_model, str) and extra_model.strip() else None)
             )
 
-            try:
-                with open(tpath, "rb") as fh:
-                    head_bytes = fh.read(min(1024, file_size))
-                    head_sha = hashlib.sha256(head_bytes).hexdigest()[:16]
+            need_resync = bool(chunk_res["need_resync"])
+            read_start = int(chunk_res["read_start"])
+            new_offset = int(chunk_res["new_offset"])
+            file_size = int(chunk_res["file_size"])
 
-                    need_resync = (
-                        (not same_path)
-                        or cur.get("offset") is None
-                        or file_size < prev_offset
-                        or (cur.get("head_sha16") and cur.get("head_sha16") != head_sha)
-                    )
-                    if not need_resync and prev_offset > 0 and cur.get("tail_sha16"):
-                        check_len = min(256, prev_offset)
-                        fh.seek(prev_offset - check_len, os.SEEK_SET)
-                        tail_check = fh.read(check_len)
-                        if hashlib.sha256(tail_check).hexdigest()[:16] != cur.get("tail_sha16"):
-                            need_resync = True
+            parsed = _parse_agy_incremental_lines(
+                chunk_res["lines"],
+                active_model=fb_model if need_resync else (cur.get("last_model") or fb_model),
+                prev_event_ts=0.0 if need_resync else float(cur.get("last_event_ts") or 0.0),
+                pricing=pricing,
+                buckets_1m=b1m_map,
+                cycle_hourly=cyc_map,
+                cut_24h=cut_24h,
+                cut_cycle=cut_cycle,
+                default_ts=now_sec,
+                exclude_windows=excl_wins,
+            )
+            if need_resync:
+                cur["coverage"] = (
+                    "complete"
+                    if (read_start == 0 and not parsed["oversized_skipped"])
+                    else "partial"
+                )
+            elif (
+                parsed["oversized_skipped"]
+                or chunk_res["oversized_unterminated"]
+                or chunk_res["truncated_by_budget"]
+            ):
+                cur["coverage"] = "partial"
+            elif "coverage" not in cur:
+                cur["coverage"] = "complete"
+            cur["last_model"] = parsed["model"]
+            prev_wt = float(cur.get("total_wt") or 0.0)
+            cur["total_wt"] = round(prev_wt + parsed["delta_wt"], 4)
+            if parsed["saw_usage"]:
+                prev_priced = bool(cur.get("priced_all", True)) if (prev_wt > 0 or (need_resync and float(cur.get("total_wt") or 0.0) > 0)) else True
+                cur["priced_all"] = prev_priced and parsed["all_priced"]
+                cur["total_usd"] = round(float(cur.get("total_usd") or 0.0) + parsed["delta_usd"], 8)
+            if parsed["last_event_ts"] > float(cur.get("last_event_ts") or 0.0):
+                cur["last_event_ts"] = parsed["last_event_ts"]
 
-                    if need_resync:
-                        read_cap = min(AGY_MAIN_BASELINE_TAIL_BYTES, remaining_global, file_size)
-                        read_start = max(0, file_size - read_cap)
-                        fh.seek(read_start, os.SEEK_SET)
-                        chunks: list[bytes] = []
-                        to_go = file_size - read_start
-                        while to_go > 0:
-                            chunk = fh.read(min(AGY_MAIN_CHUNK_BYTES, to_go))
-                            if not chunk:
-                                break
-                            chunks.append(chunk)
-                            to_go -= len(chunk)
-                        raw = b"".join(chunks)
-                        stats["bytes_read"] += len(raw)
-                        remaining_global -= len(raw)
-                        stats["sessions_read"] += 1
-
-                        last_nl = raw.rfind(b"\n")
-                        if last_nl == -1:
-                            new_offset = read_start
-                            lines = []
-                        else:
-                            complete_buf = raw[: last_nl + 1]
-                            new_offset = read_start + len(complete_buf)
-                            if read_start > 0:
-                                first_nl = complete_buf.find(b"\n")
-                                complete_buf = complete_buf[first_nl + 1 :] if first_nl != -1 else b""
-                            lines = complete_buf.splitlines()
-
-                        parsed = _parse_agy_incremental_lines(
-                            lines,
-                            active_model=fb_model,
-                            prev_event_ts=0.0,
-                            pricing=pricing,
-                            buckets_1m=b1m_map,
-                            cycle_hourly=cyc_map,
-                            cut_24h=cut_24h,
-                            cut_cycle=cut_cycle,
-                            default_ts=now_sec,
-                            exclude_windows=excl_wins,
-                        )
-                        cov = "complete" if (read_start == 0 and not parsed["oversized_skipped"]) else "partial"
-                        cur["coverage"] = cov
-                        cur["last_model"] = parsed["model"]
-                        cur["total_wt"] = round(float(cur.get("total_wt") or 0.0) + parsed["delta_wt"], 4)
-                        if parsed["saw_usage"]:
-                            prev_priced = bool(cur.get("priced_all", True)) if float(cur.get("total_wt") or 0.0) > 0 else True
-                            cur["priced_all"] = prev_priced and parsed["all_priced"]
-                            cur["total_usd"] = round(float(cur.get("total_usd") or 0.0) + parsed["delta_usd"], 8)
-                        if parsed["last_event_ts"] > float(cur.get("last_event_ts") or 0.0):
-                            cur["last_event_ts"] = parsed["last_event_ts"]
-                    else:
-                        budget = min(AGY_MAIN_MAX_SESSION_BYTES, remaining_global, max(0, file_size - prev_offset))
-                        if budget <= 0:
-                            continue
-                        fh.seek(prev_offset, os.SEEK_SET)
-                        chunks = []
-                        to_go = budget
-                        while to_go > 0:
-                            chunk = fh.read(min(AGY_MAIN_CHUNK_BYTES, to_go))
-                            if not chunk:
-                                break
-                            chunks.append(chunk)
-                            to_go -= len(chunk)
-                        raw = b"".join(chunks)
-                        stats["bytes_read"] += len(raw)
-                        remaining_global -= len(raw)
-                        stats["sessions_read"] += 1
-
-                        last_nl = raw.rfind(b"\n")
-                        if last_nl == -1:
-                            if len(raw) >= AGY_MAIN_MAX_LINE_BYTES:
-                                new_offset = prev_offset + len(raw)
-                                cur["coverage"] = "partial"
-                            else:
-                                new_offset = prev_offset
-                            lines = []
-                        else:
-                            complete_buf = raw[: last_nl + 1]
-                            new_offset = prev_offset + len(complete_buf)
-                            lines = complete_buf.splitlines()
-
-                        parsed = _parse_agy_incremental_lines(
-                            lines,
-                            active_model=cur.get("last_model") or fb_model,
-                            prev_event_ts=float(cur.get("last_event_ts") or 0.0),
-                            pricing=pricing,
-                            buckets_1m=b1m_map,
-                            cycle_hourly=cyc_map,
-                            cut_24h=cut_24h,
-                            cut_cycle=cut_cycle,
-                            default_ts=now_sec,
-                            exclude_windows=excl_wins,
-                        )
-                        if parsed["oversized_skipped"] or (new_offset < file_size and budget == AGY_MAIN_MAX_SESSION_BYTES):
-                            cur["coverage"] = "partial"
-                        elif "coverage" not in cur:
-                            cur["coverage"] = "complete"
-                        cur["last_model"] = parsed["model"]
-                        prev_wt = float(cur.get("total_wt") or 0.0)
-                        cur["total_wt"] = round(prev_wt + parsed["delta_wt"], 4)
-                        if parsed["saw_usage"]:
-                            prev_priced = bool(cur.get("priced_all", True)) if prev_wt > 0 else True
-                            cur["priced_all"] = prev_priced and parsed["all_priced"]
-                            cur["total_usd"] = round(float(cur.get("total_usd") or 0.0) + parsed["delta_usd"], 8)
-                        if parsed["last_event_ts"] > float(cur.get("last_event_ts") or 0.0):
-                            cur["last_event_ts"] = parsed["last_event_ts"]
-
-                    if new_offset > 0:
-                        tlen = min(256, new_offset)
-                        fh.seek(new_offset - tlen, os.SEEK_SET)
-                        tail_sha = hashlib.sha256(fh.read(tlen)).hexdigest()[:16]
-                    else:
-                        tail_sha = ""
-
-                    cur["transcript_path"] = str(tpath)
-                    cur["file_size"] = file_size
-                    cur["file_mtime_ns"] = mtime_ns
-                    cur["offset"] = new_offset
-                    cur["head_sha16"] = head_sha
-                    cur["tail_sha16"] = tail_sha
-                    cur["buckets_1m"] = {str(k): [round(v[0], 4), round(v[1], 8)] for k, v in b1m_map.items()}
-                    cur["cycle_hourly"] = {str(k): [round(v[0], 4), round(v[1], 8)] for k, v in cyc_map.items()}
-                    cur["updated_at"] = _to_utc_iso(now_dt)
-                    if recently_closed and new_offset >= file_size:
-                        cur["closed_revisited"] = True
-                    saved_sessions[skey] = cur
-                    processed_count += 1
-            except OSError:
-                continue
+            cur["transcript_path"] = str(tpath)
+            cur["file_size"] = file_size
+            cur["file_mtime_ns"] = int(chunk_res["mtime_ns"])
+            cur["offset"] = new_offset
+            cur["head_sha16"] = chunk_res["head_sha16"]
+            cur["head_len"] = int(chunk_res["head_len"])
+            cur["tail_sha16"] = chunk_res["tail_sha16"]
+            cur["truncated_by_budget"] = bool(chunk_res["truncated_by_budget"])
+            cur["buckets_1m"] = {str(k): [round(v[0], 4), round(v[1], 8)] for k, v in b1m_map.items()}
+            cur["cycle_hourly"] = {str(k): [round(v[0], 4), round(v[1], 8)] for k, v in cyc_map.items()}
+            cur["updated_at"] = _to_utc_iso(now_dt)
+            if recently_closed and new_offset >= file_size:
+                cur["closed_revisited"] = True
+            saved_sessions[skey] = cur
+            processed_count += 1
 
         for old_sk in list(saved_sessions.keys()):
             upd_dt = _parse_timestamp(saved_sessions[old_sk].get("updated_at"))
@@ -8955,6 +9024,936 @@ def _ingest_agy_main_sessions(
         _release_lock_quiet(lock_path)
 
     return _build_profiles_from_cursors(), stats
+
+
+def _build_session_task_windows(
+    cli: str,
+    task_items: Sequence[tuple[str, Mapping[str, Any]]],
+) -> list[dict[str, Any]]:
+    """Build sorted, non-overlapping per-task execution windows for tasks sharing one transcript."""
+    raw_wins: list[dict[str, Any]] = []
+    slack_before = 1.0 if cli == "agy" else 0.5
+    for tid, trec in task_items:
+        t_status = str(trec.get("status") or "").strip().lower()
+        is_active = t_status in ("running", "waiting_approval", "waiting_user")
+        s_dt = _parse_timestamp(trec.get("started_at") or (trec.get("created_at") if is_active else None))
+        if s_dt is None:
+            continue
+        s_ts = s_dt.timestamp()
+        if is_active:
+            e_ts: float | None = None
+        else:
+            e_dt = _parse_timestamp(trec.get("ended_at") or trec.get("updated_at"))
+            e_ts = max(s_ts, e_dt.timestamp()) if e_dt is not None else None
+        fb_m = (
+            trec.get("target_snapshot", {}).get("resolvedModel")
+            if isinstance(trec.get("target_snapshot"), Mapping)
+            else None
+        ) or trec.get("model")
+        raw_wins.append(
+            {
+                "tid": tid,
+                "s_ts": s_ts,
+                "e_ts": e_ts,
+                "win_s": s_ts - slack_before,
+                "win_e": (e_ts + 2.0) if e_ts is not None else None,
+                "fb_model": str(fb_m).strip() if isinstance(fb_m, str) and fb_m.strip() else None,
+                "is_active": is_active,
+            }
+        )
+    raw_wins.sort(key=lambda w: w["s_ts"])
+    for idx in range(1, len(raw_wins)):
+        prev = raw_wins[idx - 1]
+        cur = raw_wins[idx]
+        if prev["e_ts"] is not None and prev["win_e"] is not None:
+            if prev["win_e"] > cur["win_s"] and cur["s_ts"] >= prev["e_ts"]:
+                mid = 0.5 * (prev["e_ts"] + cur["s_ts"])
+                prev["win_e"] = mid
+                cur["win_s"] = mid
+    return raw_wins
+
+
+def _credit_task_incremental_step(
+    *,
+    cli: str,
+    ev_ts: float,
+    model_key: str | None,
+    step_split: Mapping[str, int],
+    reason_delta: int,
+    pricing: Mapping[str, Any],
+    task_wins: Sequence[dict[str, Any]],
+    task_states: dict[str, dict[str, Any]],
+    cut_24h: float,
+) -> bool:
+    """Attribute a single parsed incremental event to the matching task window on this transcript."""
+    matched: dict[str, Any] | None = None
+    for w in task_wins:
+        if ev_ts < w["win_s"]:
+            continue
+        if w["win_e"] is not None and ev_ts > w["win_e"]:
+            continue
+        matched = w
+        break
+    if matched is None:
+        return False
+
+    tid = matched["tid"]
+    tstate = task_states.get(tid)
+    if tstate is None:
+        tstate = {
+            "buckets_1m": {},
+            "by_model": {},
+            "last_model": None,
+            "last_event_ts": 0.0,
+        }
+        task_states[tid] = tstate
+
+    eff_model = model_key or matched["fb_model"] or tstate.get("last_model") or "unknown"
+    b_ev_ts = max(ev_ts, float(matched["s_ts"]))
+    if matched["e_ts"] is not None:
+        b_ev_ts = min(b_ev_ts, float(matched["e_ts"]))
+
+    bm = tstate["by_model"]
+    slot_m = bm.get(eff_model)
+    if slot_m is None:
+        bm[eff_model] = [
+            int(step_split.get("input", 0)),
+            int(step_split.get("cached_input", 0)),
+            int(step_split.get("cache_write", 0)),
+            int(step_split.get("output", 0)),
+            max(0, int(reason_delta)),
+        ]
+    else:
+        slot_m[0] += int(step_split.get("input", 0))
+        slot_m[1] += int(step_split.get("cached_input", 0))
+        slot_m[2] += int(step_split.get("cache_write", 0))
+        slot_m[3] += int(step_split.get("output", 0))
+        slot_m[4] += max(0, int(reason_delta))
+
+    wt_res = compute_weighted_tokens(step_split, pricing, cli, eff_model)
+    wt_val = float(wt_res["weighted_tokens"])
+    usd_val = wt_res["cost_usd"]
+    prev_t_ts = float(tstate.get("last_event_ts") or 0.0)
+    _add_to_sparse_buckets(
+        tstate["buckets_1m"],
+        prev_t_ts if prev_t_ts > 0.0 else b_ev_ts,
+        b_ev_ts,
+        60,
+        wt_val,
+        usd_val,
+        min_ts=cut_24h,
+    )
+    if b_ev_ts > prev_t_ts:
+        tstate["last_event_ts"] = b_ev_ts
+    tstate["last_model"] = eff_model
+    return True
+
+
+def _parse_codex_task_incremental_lines(
+    lines: Sequence[bytes],
+    *,
+    active_model: str | None,
+    prev_cum: list[int] | None,
+    prev_reason: int,
+    read_start_zero: bool,
+    pricing: Mapping[str, Any],
+    task_wins: Sequence[dict[str, Any]],
+    task_states: dict[str, dict[str, Any]],
+    cut_24h: float,
+    default_ts: float,
+    has_token_count: bool = False,
+) -> dict[str, Any]:
+    """Process completed Codex rollout JSONL lines into per-task sparse 1m buckets and raw tokens."""
+    cur_model = active_model
+    if isinstance(prev_cum, list) and len(prev_cum) == 5:
+        cur_cum: list[int] | None = list(prev_cum)
+        cur_reason = max(0, int(prev_reason))
+    elif read_start_zero:
+        cur_cum = [0, 0, 0, 0, 0]
+        cur_reason = 0
+    else:
+        cur_cum = None
+        cur_reason = 0
+
+    use_records = not (has_token_count or _codex_lines_have_token_count(lines))
+    # A forked or resumed transcript opens with the parent's cumulative total, so the first event
+    # read from the start of a file is credited by its own step (last_token_usage).
+    first_total_pending = read_start_zero and not (isinstance(prev_cum, list) and len(prev_cum) == 5)
+    # A running total built from records alone already holds the response the next token_count reports
+    total_from_records = cur_cum is not None and not first_total_pending and not has_token_count
+    oversized_skipped = False
+    discontinuity = False
+    saw_usage = False
+    last_event_ts = 0.0
+
+    for raw_line in lines:
+        if len(raw_line) > TASK_INGEST_MAX_LINE_BYTES:
+            oversized_skipped = True
+            continue
+        stripped = raw_line.strip()
+        if not stripped:
+            continue
+        if (
+            b"token_count" not in stripped
+            and b"turn_context" not in stripped
+            and b"session_meta" not in stripped
+            and b"token_usage_record" not in stripped
+        ):
+            continue
+        try:
+            rec = json.loads(stripped.decode("utf-8", errors="replace"))
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(rec, Mapping):
+            continue
+
+        rm = _extract_codex_model_from_record(rec)
+        if rm:
+            cur_model = rm
+        rtype = rec.get("type")
+        payload = rec.get("payload")
+        if not isinstance(payload, Mapping):
+            continue
+        ts_dt = _parse_timestamp(rec.get("timestamp"))
+        ev_ts = ts_dt.timestamp() if ts_dt is not None else default_ts
+
+        step_split: dict[str, int] | None = None
+        reason_delta = 0
+        if rtype == "event_msg" and payload.get("type") == "token_count":
+            info = payload.get("info")
+            if not isinstance(info, Mapping):
+                continue
+            tot_blk = info.get("total_token_usage")
+            last_blk = info.get("last_token_usage")
+            tot_tup = _codex_raw_usage_tuple(tot_blk)
+            last_tup = _codex_raw_usage_tuple(last_blk)
+            tot_reason = (
+                _nonneg_int(tot_blk.get("reasoning_output_tokens"))
+                if isinstance(tot_blk, Mapping)
+                else 0
+            )
+            last_reason = (
+                _nonneg_int(last_blk.get("reasoning_output_tokens"))
+                if isinstance(last_blk, Mapping)
+                else 0
+            )
+            if tot_tup is not None:
+                if total_from_records:
+                    total_from_records = False
+                    cur_cum = list(tot_tup)
+                    cur_reason = tot_reason
+                    continue
+                if cur_cum is None:
+                    cur_cum = list(tot_tup)
+                    cur_reason = tot_reason
+                    if ev_ts > last_event_ts:
+                        last_event_ts = ev_ts
+                    if last_tup is not None:
+                        step_split = _codex_split_uncached(*last_tup)
+                        reason_delta = last_reason
+                    else:
+                        continue
+                else:
+                    if first_total_pending and last_tup is not None and sum(cur_cum) == 0:
+                        diffs = list(last_tup)
+                        cur_reason = max(0, tot_reason - last_reason)
+                    else:
+                        diffs = [tot_tup[i] - cur_cum[i] for i in range(5)]
+                    first_total_pending = False
+                    if diffs[0] == 0 and diffs[1] == 0 and diffs[2] == 0 and diffs[3] == 0:
+                        continue
+                    if diffs[0] >= 0 and diffs[1] >= 0 and diffs[2] >= 0 and diffs[3] >= 0:
+                        step_split = _codex_split_uncached(*diffs)
+                        reason_delta = max(0, tot_reason - cur_reason)
+                        cur_cum = list(tot_tup)
+                        cur_reason = tot_reason
+                    else:
+                        discontinuity = True
+                        cur_cum = list(tot_tup)
+                        cur_reason = tot_reason
+                        if last_tup is not None:
+                            step_split = _codex_split_uncached(*last_tup)
+                            reason_delta = last_reason
+                        else:
+                            continue
+            elif last_tup is not None:
+                step_split = _codex_split_uncached(*last_tup)
+                reason_delta = last_reason
+        elif rtype == "token_usage_record" and use_records:
+            u_blk = payload.get("usage")
+            u_tup = _codex_raw_usage_tuple(u_blk)
+            if u_tup is not None:
+                step_split = _codex_split_uncached(*u_tup)
+                reason_delta = (
+                    _nonneg_int(u_blk.get("reasoning_output_tokens"))
+                    if isinstance(u_blk, Mapping)
+                    else 0
+                )
+                if cur_cum is not None:
+                    # Keep the running total in step, so a later token_count adds nothing twice
+                    cur_cum = [cur_cum[i] + u_tup[i] for i in range(5)]
+                    cur_reason += reason_delta
+
+        if step_split is None or step_split["total"] <= 0:
+            continue
+        if ev_ts > last_event_ts:
+            last_event_ts = ev_ts
+        if _credit_task_incremental_step(
+            cli="codex",
+            ev_ts=ev_ts,
+            model_key=cur_model,
+            step_split=step_split,
+            reason_delta=reason_delta,
+            pricing=pricing,
+            task_wins=task_wins,
+            task_states=task_states,
+            cut_24h=cut_24h,
+        ):
+            saw_usage = True
+
+    return {
+        "model": cur_model,
+        "cum": cur_cum,
+        "reason": cur_reason,
+        "saw_usage": saw_usage,
+        "oversized_skipped": oversized_skipped,
+        "discontinuity": discontinuity,
+        "last_event_ts": last_event_ts,
+        "has_token_count": not use_records,
+    }
+
+
+def _parse_agy_task_incremental_lines(
+    lines: Sequence[bytes],
+    *,
+    active_model: str | None,
+    prev_step_sigs: Sequence[Sequence[Any]] | None,
+    pricing: Mapping[str, Any],
+    task_wins: Sequence[dict[str, Any]],
+    task_states: dict[str, dict[str, Any]],
+    cut_24h: float,
+    default_ts: float,
+) -> dict[str, Any]:
+    """Process completed agy transcript JSONL lines into per-task sparse 1m buckets and raw tokens."""
+    cur_model = active_model
+    oversized_skipped = False
+    saw_usage = False
+    last_event_ts = 0.0
+    step_sig_order: list[tuple[int, str]] = []
+    seen_steps: set[tuple[int, str]] = set()
+    if prev_step_sigs:
+        for item in prev_step_sigs:
+            if isinstance(item, (list, tuple)) and len(item) >= 2:
+                try:
+                    sig = (int(item[0]), str(item[1]))
+                    if sig not in seen_steps:
+                        seen_steps.add(sig)
+                        step_sig_order.append(sig)
+                except (TypeError, ValueError):
+                    continue
+
+    for raw_line in lines:
+        if len(raw_line) > TASK_INGEST_MAX_LINE_BYTES:
+            oversized_skipped = True
+            continue
+        stripped = raw_line.strip()
+        if not stripped:
+            continue
+        if b"PLANNER_RESPONSE" not in stripped and b'"MODEL"' not in stripped:
+            continue
+        try:
+            rec = json.loads(stripped.decode("utf-8", errors="replace"))
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(rec, Mapping):
+            continue
+
+        step_idx = rec.get("step_index")
+        ts_raw = rec.get("created_at") if rec.get("created_at") is not None else rec.get("timestamp")
+        prev_seen_len = len(seen_steps)
+        extracted = _extract_agy_planner_step(rec, seen_steps, fallback_model=cur_model)
+        if extracted is None:
+            continue
+        if type(step_idx) is int and len(seen_steps) > prev_seen_len:
+            step_sig_order.append((step_idx, str(ts_raw or "")))
+        ts_dt, m_key, step_split = extracted
+        if m_key and m_key != "unknown":
+            cur_model = m_key
+        ev_ts = ts_dt.timestamp() if ts_dt is not None else default_ts
+        reason_delta = _nonneg_int(
+            rec.get("reasoning_tokens")
+            if rec.get("reasoning_tokens") is not None
+            else (
+                rec.get("thoughts_tokens")
+                if rec.get("thoughts_tokens") is not None
+                else (
+                    rec.get("reasoning_output_tokens")
+                    if rec.get("reasoning_output_tokens") is not None
+                    else rec.get("reasoning")
+                )
+            )
+        )
+        if ev_ts > last_event_ts:
+            last_event_ts = ev_ts
+        if _credit_task_incremental_step(
+            cli="agy",
+            ev_ts=ev_ts,
+            model_key=cur_model,
+            step_split=step_split,
+            reason_delta=reason_delta,
+            pricing=pricing,
+            task_wins=task_wins,
+            task_states=task_states,
+            cut_24h=cut_24h,
+        ):
+            saw_usage = True
+
+    tail_sigs = [[s[0], s[1]] for s in step_sig_order[-TASK_INGEST_MAX_STEP_SIGS:]]
+    return {
+        "model": cur_model,
+        "step_sigs": tail_sigs,
+        "saw_usage": saw_usage,
+        "oversized_skipped": oversized_skipped,
+        "last_event_ts": last_event_ts,
+    }
+
+
+def _ingest_task_sessions(
+    *,
+    state_dir: Path,
+    tasks_raw: Mapping[str, Any],
+    sessions_raw: Mapping[str, Any],
+    tasks_usage: Mapping[str, Mapping[str, Any]],
+    pricing: Mapping[str, Any],
+    provider_home_by_cli: Mapping[str, str],
+    default_codex_sessions: Path,
+    default_agy_home: Path | None,
+    now_dt: datetime,
+    non_blocking: bool = False,
+    allow_account_files: bool = False,
+    max_sessions_per_cycle: int = TASK_INGEST_MAX_SESSIONS_PER_CYCLE,
+) -> tuple[dict[str, dict[str, Any]], dict[str, Any]]:
+    """Bounded incremental per-minute bucket & live-rate ingestion for delegated codex/agy task sessions.
+
+    Reuses the shared offset/hash chunk reader (`_read_transcript_incremental_chunk`) and per-home
+    `rates/<cli>/<h16>/cursors.json` store (`task_sessions` section) without touching `main_sessions`.
+    Running tasks are read incrementally on every refresh when their transcript grows; finished tasks
+    within the 24h retained window perform at most one final catch-up read and are then served with
+    zero transcript opens.
+    """
+    from .accounts import usage_home_key
+
+    stats: dict[str, Any] = {
+        "sessions_considered": 0,
+        "sessions_cached": 0,
+        "sessions_read": 0,
+        "sessions_deferred": 0,
+        "bytes_read": 0,
+        "skipped_locked": False,
+    }
+    if not tasks_raw:
+        return {}, stats
+
+    now_sec = now_dt.timestamp()
+    cut_24h = now_sec - TASK_INGEST_RETENTION_SECONDS
+
+    # 1. Group eligible tasks by (cli, home_key, task_session_cursor_key)
+    groups: dict[tuple[str, str, str], dict[str, Any]] = {}
+    for tid, trec in sorted(tasks_raw.items()):
+        if not isinstance(trec, Mapping):
+            continue
+        if trec.get("kind") == "native_subagent" or trec.get("is_native_subagent"):
+            continue
+        cli = str(trec.get("cli") or "").strip().lower()
+        if cli not in ("codex", "agy"):
+            continue
+        t_status = str(trec.get("status") or "").strip().lower()
+        is_active = t_status in ("running", "waiting_approval", "waiting_user")
+        is_terminal = t_status in _TERMINAL_TASK_STATUSES
+        if not is_active and not is_terminal:
+            continue
+
+        tid_str = str(tid)
+        u_rec = tasks_usage.get(tid_str) if isinstance(tasks_usage, Mapping) else None
+        if is_terminal:
+            if isinstance(u_rec, Mapping):
+                if u_rec.get("observation_quality") == "no_usage" or u_rec.get("usage_status") == "no_usage":
+                    continue
+                if u_rec.get("buckets_1m") or u_rec.get("buckets_5m") or u_rec.get("buckets_15m"):
+                    continue
+            end_dt = _parse_timestamp(
+                trec.get("ended_at") or trec.get("updated_at") or trec.get("started_at")
+            )
+            if end_dt is None or end_dt.timestamp() < cut_24h:
+                continue
+
+        raw_skey = trec.get("session_key")
+        skey_s = raw_skey.strip() if isinstance(raw_skey, str) and raw_skey.strip() else None
+        raw_nsid = trec.get("native_session_id")
+        nsid_s = raw_nsid.strip() if isinstance(raw_nsid, str) and raw_nsid.strip() else None
+        raw_tp = trec.get("transcript_path")
+        tp_s = raw_tp.strip() if isinstance(raw_tp, str) and raw_tp.strip() else None
+
+        # Terminal tasks require a recorded native session; active tasks also accept direct transcript_path.
+        if is_terminal and not (skey_s or nsid_s):
+            continue
+        if is_active and not (skey_s or nsid_s or tp_s):
+            continue
+
+        t_skey = skey_s or (f"{cli}:{nsid_s}" if nsid_s else f"{cli}:task:{tid_str}")
+        raw_cli_home = trec.get("cli_home")
+        if (not isinstance(raw_cli_home, str) or not raw_cli_home.strip()) and skey_s:
+            linked_s = sessions_raw.get(skey_s)
+            if isinstance(linked_s, Mapping):
+                raw_cli_home = linked_s.get("cli_home")
+        if isinstance(raw_cli_home, str) and raw_cli_home.strip():
+            try:
+                home_key = usage_home_key(cli, raw_cli_home.strip())
+            except Exception:
+                home_key = str(provider_home_by_cli.get(cli) or f"{cli}:default")
+        else:
+            home_key = str(provider_home_by_cli.get(cli) or f"{cli}:default")
+
+        gkey = (cli, home_key, t_skey)
+        grp = groups.get(gkey)
+        ref_dt = _parse_timestamp(
+            trec.get("updated_at") or trec.get("ended_at") or trec.get("started_at") or trec.get("created_at")
+        )
+        ref_ts = ref_dt.timestamp() if ref_dt is not None else 0.0
+        if grp is None:
+            grp = {
+                "cli": cli,
+                "home_key": home_key,
+                "t_skey": t_skey,
+                "tasks": [],
+                "has_active": False,
+                "newest_ts": 0.0,
+            }
+            groups[gkey] = grp
+        grp["tasks"].append((tid_str, trec))
+        if is_active:
+            grp["has_active"] = True
+        if ref_ts > grp["newest_ts"]:
+            grp["newest_ts"] = ref_ts
+
+    if not groups:
+        return {}, stats
+
+    stats["sessions_considered"] = len(groups)
+
+    # 2. Load per-(cli, home_key) cursor stores once
+    home_docs: dict[tuple[str, str], dict[str, Any]] = {}
+    home_paths: dict[tuple[str, str], tuple[Path, Path]] = {}
+    for cli, home_key, _ in groups.keys():
+        hk_pair = (cli, home_key)
+        if hk_pair in home_docs:
+            continue
+        h16 = hashlib.sha256(home_key.encode("utf-8")).hexdigest()[:16]
+        cdir = _rates_root(state_dir) / cli / h16
+        cpath = cdir / "cursors.json"
+        lpath = cdir / "ingest.lock"
+        home_paths[hk_pair] = (cpath, lpath)
+        home_docs[hk_pair] = _load_rate_cursors_doc(cpath)
+
+    def _task_terminal_sig(trec: Mapping[str, Any]) -> str:
+        return "|".join(
+            str(trec.get(k) or "").strip()
+            for k in ("status", "started_at", "ended_at", "native_session_id", "session_key")
+        )
+
+    def _is_group_finalized(grp: Mapping[str, Any], cur: Mapping[str, Any] | None) -> bool:
+        if grp["has_active"] or not isinstance(cur, Mapping):
+            return False
+        if not cur.get("closed_revisited"):
+            return False
+        if cur.get("missing") and bool(allow_account_files) and not bool(cur.get("missing_allow_discovery")):
+            return False
+        fin_map = cur.get("finalized_tasks")
+        if not isinstance(fin_map, Mapping):
+            return False
+        for tid_str, trec in grp["tasks"]:
+            if fin_map.get(tid_str) != _task_terminal_sig(trec):
+                return False
+        return True
+
+    # Partition into finalized (zero-open cache hits) vs pending (active first, then newest terminal)
+    pending_groups: list[dict[str, Any]] = []
+    for gkey, grp in sorted(groups.items()):
+        doc = home_docs[(grp["cli"], grp["home_key"])]
+        cur = doc["task_sessions"].get(grp["t_skey"])
+        if _is_group_finalized(grp, cur):
+            stats["sessions_cached"] += 1
+        else:
+            pending_groups.append(grp)
+
+    # Order pending: active (running) first, then newest terminal first
+    pending_groups.sort(
+        key=lambda g: (0 if g["has_active"] else 1, -float(g["newest_ts"]), g["t_skey"])
+    )
+
+    if pending_groups:
+        # Acquire per-home non-blocking locks only for homes with pending work
+        pending_homes = sorted({(g["cli"], g["home_key"]) for g in pending_groups})
+        locked_homes: set[tuple[str, str]] = set()
+        dirty_homes: set[tuple[str, str]] = set()
+        for hk_pair in pending_homes:
+            _, lpath = home_paths[hk_pair]
+            if _acquire_nonblocking_lock(lpath, now_dt):
+                locked_homes.add(hk_pair)
+            else:
+                stats["skipped_locked"] = True
+
+        try:
+            remaining_bytes = TASK_INGEST_MAX_CYCLE_BYTES
+            max_reads = max(1, int(max_sessions_per_cycle))
+            reads_done = 0
+            lookup_budget = _new_lookup_budget(non_blocking=bool(non_blocking))
+            dir_index: dict[str, dict[str, Any]] = {}
+
+            for g_idx, grp in enumerate(pending_groups):
+                hk_pair = (grp["cli"], grp["home_key"])
+                if hk_pair not in locked_homes:
+                    stats["sessions_deferred"] += 1
+                    continue
+                if reads_done >= max_reads or remaining_bytes <= 0:
+                    stats["sessions_deferred"] += len(pending_groups) - g_idx
+                    break
+
+                cli = grp["cli"]
+                t_skey = grp["t_skey"]
+                doc = home_docs[hk_pair]
+                saved_ts: dict[str, Any] = doc["task_sessions"]
+                cur = saved_ts.get(t_skey)
+                if not isinstance(cur, dict):
+                    cur = {}
+
+                # Resolve transcript path (reuse validated cached path first to avoid directory lookups)
+                tpath: Path | None = None
+                miss_reason: str | None = None
+                cached_tp = cur.get("transcript_path")
+                if isinstance(cached_tp, str) and cached_tp.strip():
+                    cand_cached = Path(cached_tp.strip())
+                    if cli == "agy":
+                        cand_cached = _resolve_agy_transcript_path(cand_cached)
+                    try:
+                        if cand_cached.is_file():
+                            tpath = cand_cached
+                    except OSError:
+                        tpath = None
+
+                if tpath is None:
+                    for _, trec in grp["tasks"]:
+                        _, cand, m_reason = _resolve_task_transcript_with_reason(
+                            trec,
+                            sessions_raw,
+                            default_codex_sessions=default_codex_sessions,
+                            default_agy_home=default_agy_home,
+                            strict_home=True,
+                            allow_broad_discovery=bool(allow_account_files),
+                            lookup_budget=lookup_budget,
+                            dir_index=dir_index,
+                        )
+                        if m_reason == "lookup_budget_exhausted":
+                            miss_reason = m_reason
+                            break
+                        if cand is not None and cand.is_file():
+                            tpath = cand
+                            miss_reason = None
+                            break
+                        if miss_reason is None:
+                            miss_reason = m_reason
+
+                if miss_reason == "lookup_budget_exhausted":
+                    stats["sessions_deferred"] += len(pending_groups) - g_idx
+                    break
+
+                if tpath is None or not tpath.is_file():
+                    if not grp["has_active"]:
+                        cur["missing"] = True
+                        cur["missing_allow_discovery"] = bool(allow_account_files)
+                        cur["closed_revisited"] = True
+                        fin_map = cur.setdefault("finalized_tasks", {})
+                        if not isinstance(fin_map, dict):
+                            fin_map = {}
+                            cur["finalized_tasks"] = fin_map
+                        for tid_str, trec in grp["tasks"]:
+                            fin_map[tid_str] = _task_terminal_sig(trec)
+                        cur["updated_at"] = _to_utc_iso(now_dt)
+                        saved_ts[t_skey] = cur
+                        dirty_homes.add(hk_pair)
+                    continue
+
+                chunk_res = _read_transcript_incremental_chunk(
+                    tpath,
+                    cur,
+                    max_baseline_bytes=TASK_INGEST_BASELINE_TAIL_BYTES,
+                    max_session_bytes=TASK_INGEST_MAX_SESSION_BYTES,
+                    chunk_bytes=TASK_INGEST_CHUNK_BYTES,
+                    max_line_bytes=TASK_INGEST_MAX_LINE_BYTES,
+                    remaining_global=remaining_bytes,
+                )
+                if chunk_res is None:
+                    continue
+
+                if chunk_res.get("unchanged"):
+                    stats["sessions_cached"] += 1
+                    if not grp["has_active"]:
+                        fin_map = cur.setdefault("finalized_tasks", {})
+                        if not isinstance(fin_map, dict):
+                            fin_map = {}
+                            cur["finalized_tasks"] = fin_map
+                        for tid_str, trec in grp["tasks"]:
+                            fin_map[tid_str] = _task_terminal_sig(trec)
+                        cur["closed_revisited"] = True
+                        cur["updated_at"] = _to_utc_iso(now_dt)
+                        saved_ts[t_skey] = cur
+                        dirty_homes.add(hk_pair)
+                    continue
+
+                if chunk_res.get("skipped_no_budget"):
+                    stats["sessions_deferred"] += len(pending_groups) - g_idx
+                    break
+
+                cur.pop("missing", None)
+                stats["bytes_read"] += int(chunk_res["bytes_read"])
+                remaining_bytes -= int(chunk_res["bytes_read"])
+                stats["sessions_read"] += 1
+                reads_done += 1
+
+                need_resync = bool(chunk_res["need_resync"])
+                read_start = int(chunk_res["read_start"])
+                new_offset = int(chunk_res["new_offset"])
+                file_size = int(chunk_res["file_size"])
+
+                # Hydrate existing per-task mutable state (reset on resync to avoid duplicate attribution)
+                task_states: dict[str, dict[str, Any]] = {}
+                if not need_resync and isinstance(cur.get("tasks"), Mapping):
+                    for old_tid, old_ts in cur["tasks"].items():
+                        if not isinstance(old_ts, Mapping):
+                            continue
+                        b1m_h: dict[int, list[float]] = {
+                            int(k): [float(v[0]), float(v[1])]
+                            for k, v in (old_ts.get("buckets_1m") or {}).items()
+                            if int(k) + 60 >= cut_24h and isinstance(v, list) and len(v) >= 2
+                        }
+                        bm_h: dict[str, list[int]] = {}
+                        if isinstance(old_ts.get("by_model"), Mapping):
+                            for mk, mv in old_ts["by_model"].items():
+                                if isinstance(mv, list) and len(mv) >= 4:
+                                    bm_h[str(mk)] = [
+                                        _nonneg_int(mv[0]),
+                                        _nonneg_int(mv[1]),
+                                        _nonneg_int(mv[2]),
+                                        _nonneg_int(mv[3]),
+                                        _nonneg_int(mv[4]) if len(mv) >= 5 else 0,
+                                    ]
+                        task_states[str(old_tid)] = {
+                            "buckets_1m": b1m_h,
+                            "by_model": bm_h,
+                            "last_model": old_ts.get("last_model"),
+                            "last_event_ts": float(old_ts.get("last_event_ts") or 0.0),
+                        }
+
+                task_wins = _build_session_task_windows(cli, grp["tasks"])
+                fb_session_model = None
+                for w in task_wins:
+                    if w["fb_model"]:
+                        fb_session_model = w["fb_model"]
+                        break
+
+                if cli == "codex":
+                    parsed = _parse_codex_task_incremental_lines(
+                        chunk_res["lines"],
+                        active_model=(
+                            fb_session_model
+                            if need_resync
+                            else (cur.get("last_model") or fb_session_model)
+                        ),
+                        prev_cum=None if need_resync else cur.get("last_cum_tokens"),
+                        prev_reason=0 if need_resync else int(cur.get("last_cum_reason") or 0),
+                        read_start_zero=(need_resync and read_start == 0),
+                        pricing=pricing,
+                        task_wins=task_wins,
+                        task_states=task_states,
+                        cut_24h=cut_24h,
+                        default_ts=now_sec,
+                        has_token_count=(not need_resync and bool(cur.get("has_token_count"))),
+                    )
+                    cur["has_token_count"] = bool(parsed["has_token_count"])
+                    cur["last_cum_tokens"] = parsed["cum"]
+                    cur["last_cum_reason"] = int(parsed.get("reason") or 0)
+                    cur["last_model"] = parsed["model"]
+                    had_gap = bool(
+                        parsed["oversized_skipped"]
+                        or parsed["discontinuity"]
+                        or chunk_res["oversized_unterminated"]
+                        or chunk_res["truncated_by_budget"]
+                    )
+                else:
+                    parsed = _parse_agy_task_incremental_lines(
+                        chunk_res["lines"],
+                        active_model=(
+                            fb_session_model
+                            if need_resync
+                            else (cur.get("last_model") or fb_session_model)
+                        ),
+                        prev_step_sigs=None if need_resync else cur.get("last_step_sigs"),
+                        pricing=pricing,
+                        task_wins=task_wins,
+                        task_states=task_states,
+                        cut_24h=cut_24h,
+                        default_ts=now_sec,
+                    )
+                    cur["last_step_sigs"] = parsed["step_sigs"]
+                    cur["last_model"] = parsed["model"]
+                    had_gap = bool(
+                        parsed["oversized_skipped"]
+                        or chunk_res["oversized_unterminated"]
+                        or chunk_res["truncated_by_budget"]
+                    )
+
+                if need_resync:
+                    cur["coverage"] = "complete" if (read_start == 0 and not had_gap) else "partial"
+                elif had_gap:
+                    cur["coverage"] = "partial"
+                elif "coverage" not in cur:
+                    cur["coverage"] = "complete"
+
+                if parsed["last_event_ts"] > float(cur.get("last_event_ts") or 0.0):
+                    cur["last_event_ts"] = parsed["last_event_ts"]
+
+                cur["transcript_path"] = str(tpath)
+                cur["file_size"] = file_size
+                cur["file_mtime_ns"] = int(chunk_res["mtime_ns"])
+                cur["offset"] = new_offset
+                cur["head_sha16"] = chunk_res["head_sha16"]
+                cur["head_len"] = int(chunk_res["head_len"])
+                cur["tail_sha16"] = chunk_res["tail_sha16"]
+                cur["truncated_by_budget"] = bool(chunk_res["truncated_by_budget"])
+                cur["updated_at"] = _to_utc_iso(now_dt)
+                cur["tasks"] = {
+                    t_k: {
+                        "buckets_1m": {
+                            str(bk): [round(bv[0], 4), round(bv[1], 8)]
+                            for bk, bv in ts_v["buckets_1m"].items()
+                            if int(bk) + 60 >= cut_24h
+                        },
+                        "by_model": ts_v["by_model"],
+                        "last_model": ts_v.get("last_model"),
+                        "last_event_ts": float(ts_v.get("last_event_ts") or 0.0),
+                    }
+                    for t_k, ts_v in task_states.items()
+                }
+                if not grp["has_active"] and new_offset >= file_size:
+                    fin_map = cur.setdefault("finalized_tasks", {})
+                    if not isinstance(fin_map, dict):
+                        fin_map = {}
+                        cur["finalized_tasks"] = fin_map
+                    for tid_str, trec in grp["tasks"]:
+                        fin_map[tid_str] = _task_terminal_sig(trec)
+                    cur["closed_revisited"] = True
+                else:
+                    cur["closed_revisited"] = False
+                saved_ts[t_skey] = cur
+                dirty_homes.add(hk_pair)
+
+            # Prune expired task_sessions (>24h retention) and persist dirty cursor files
+            active_skeys_by_home: dict[tuple[str, str], set[str]] = {}
+            for g in groups.values():
+                active_skeys_by_home.setdefault((g["cli"], g["home_key"]), set()).add(g["t_skey"])
+            for hk_pair in dirty_homes:
+                doc = home_docs[hk_pair]
+                saved_ts = doc["task_sessions"]
+                keep_skeys = active_skeys_by_home.get(hk_pair, set())
+                for old_sk in list(saved_ts.keys()):
+                    if old_sk in keep_skeys:
+                        continue
+                    upd_dt = _parse_timestamp(saved_ts[old_sk].get("updated_at"))
+                    if upd_dt is not None and (now_sec - upd_dt.timestamp()) > TASK_INGEST_RETENTION_SECONDS:
+                        saved_ts.pop(old_sk, None)
+                cpath, _ = home_paths[hk_pair]
+                try:
+                    _atomic_write_json_fast(cpath, doc)
+                except (LivePathBlockedError, OSError):
+                    pass
+        finally:
+            for hk_pair in locked_homes:
+                _, lpath = home_paths[hk_pair]
+                _release_lock_quiet(lpath)
+
+    # 3. Export per-task buckets & live tokens from cursor state
+    out_profiles: dict[str, dict[str, Any]] = {}
+    for grp in groups.values():
+        doc = home_docs[(grp["cli"], grp["home_key"])]
+        cur = doc["task_sessions"].get(grp["t_skey"])
+        if not isinstance(cur, Mapping) or cur.get("missing"):
+            continue
+        cur_tasks = cur.get("tasks") if isinstance(cur.get("tasks"), Mapping) else {}
+        cur_offset = int(cur.get("offset") or 0)
+        cur_cov = str(cur.get("coverage") or "partial")
+        for tid_str, _ in grp["tasks"]:
+            tstate = cur_tasks.get(tid_str)
+            if not isinstance(tstate, Mapping):
+                continue
+            b1m_raw = tstate.get("buckets_1m") if isinstance(tstate.get("buckets_1m"), Mapping) else {}
+            b1m_int = {
+                int(k): v
+                for k, v in b1m_raw.items()
+                if isinstance(v, list) and len(v) >= 1
+            }
+            b1, b5, b15 = _export_sparse_buckets(b1m_int, now_sec=now_sec)
+
+            raw_bm = tstate.get("by_model") if isinstance(tstate.get("by_model"), Mapping) else {}
+            by_model_norm: dict[str, dict[str, int]] = {}
+            tot_norm = _empty_normalized_tokens()
+            for mk, mv in raw_bm.items():
+                if not isinstance(mv, list) or len(mv) < 4:
+                    continue
+                nm = normalize_usage_tokens(
+                    {
+                        "input": _nonneg_int(mv[0]),
+                        "cached_input": _nonneg_int(mv[1]),
+                        "cache_write": _nonneg_int(mv[2]),
+                        "output": _nonneg_int(mv[3]),
+                        "reasoning": _nonneg_int(mv[4]) if len(mv) >= 5 else 0,
+                    }
+                )
+                if nm["total"] > 0:
+                    by_model_norm[str(mk)] = nm
+                    _add_normalized_tokens(tot_norm, nm)
+
+            if not b1 and not b5 and not b15 and tot_norm["total"] <= 0:
+                continue
+
+            last_ev = float(tstate.get("last_event_ts") or 0.0)
+            rev_sig = _canonical_json_sha256(
+                {
+                    "b1": b1,
+                    "b5": b5,
+                    "b15": b15,
+                    "tot": tot_norm["total"],
+                    "off": cur_offset,
+                }
+            )[:12]
+            out_profiles[tid_str] = {
+                "task_id": tid_str,
+                "cli": grp["cli"],
+                "model": tstate.get("last_model") or cur.get("last_model"),
+                "coverage": cur_cov,
+                "profile_revision": rev_sig,
+                "tokens": tot_norm,
+                "by_model": by_model_norm,
+                "last_event_at": (
+                    _to_utc_iso(datetime.fromtimestamp(last_ev, tz=timezone.utc))
+                    if last_ev > 0.0
+                    else None
+                ),
+                "buckets_1m": b1,
+                "buckets_5m": b5,
+                "buckets_15m": b15,
+            }
+
+    return out_profiles, stats
 
 
 # ---------------------------------------------------------------------------
@@ -10952,8 +11951,8 @@ def _build_normalized_tasks_usage_core(
             "weekly_share_reset_key": None,
             "weekly_share_pool_key": None,
         }
-        if task_b1:
-            task_entry["buckets_1m"] = task_b1
+        if task_b1 or task_b5 or task_b15:
+            task_entry["buckets_1m"] = task_b1 or []
             task_entry["buckets_5m"] = task_b5 or []
             task_entry["buckets_15m"] = task_b15 or []
         tasks_usage[tid_str] = task_entry
@@ -11442,6 +12441,98 @@ def compute_usage_snapshot(
         **agy_main_profiles,
     }
 
+    # V093: incremental per-minute task-session buckets & live running-task rate (codex + agy)
+    task_session_profiles, task_ingest_stats = _ingest_task_sessions(
+        state_dir=eff_state_dir,
+        tasks_raw=tasks_raw,
+        sessions_raw=sessions_raw,
+        tasks_usage=tasks_usage,
+        pricing=pricing,
+        provider_home_by_cli=provider_home_by_cli,
+        default_codex_sessions=cx_sessions_dir,
+        default_agy_home=agy_default_home_p,
+        now_dt=now_dt,
+        non_blocking=bool(non_blocking),
+        allow_account_files=allow_account_files,
+    )
+    for tid_str, tprof in task_session_profiles.items():
+        t_entry = tasks_usage.get(tid_str)
+        t_raw = tasks_raw.get(tid_str)
+        if not isinstance(t_entry, dict) or not isinstance(t_raw, Mapping):
+            continue
+        has_inc_buckets = bool(
+            tprof.get("buckets_1m") or tprof.get("buckets_5m") or tprof.get("buckets_15m")
+        )
+        t_status = str(t_raw.get("status") or "").strip().lower()
+        is_active_task = t_status in ("running", "waiting_approval", "waiting_user")
+        is_frozen_task = frozen_by_tid.get(tid_str) is not None or bool(t_entry.get("frozen"))
+
+        # Attach per-minute buckets for shape (never override confirmed no_usage or backfill buckets)
+        if has_inc_buckets and t_entry.get("observation_quality") != "no_usage":
+            if not (t_entry.get("buckets_1m") or t_entry.get("buckets_5m") or t_entry.get("buckets_15m")):
+                t_entry["buckets_1m"] = tprof["buckets_1m"]
+                t_entry["buckets_5m"] = tprof["buckets_5m"]
+                t_entry["buckets_15m"] = tprof["buckets_15m"]
+                t_entry["bucket_coverage"] = tprof.get("coverage") or "partial"
+                t_entry["profile_revision"] = tprof.get("profile_revision")
+
+        # For running tasks without frozen totals, supply live rate, tokens, and pricing from incremental ingestion.
+        # Finished/frozen tasks keep their frozen totals, cost, and weekly share authoritative.
+        if is_active_task and not is_frozen_task:
+            inc_tokens = tprof.get("tokens")
+            inc_by_model = tprof.get("by_model")
+            cur_tot = int((t_entry.get("tokens") or {}).get("total") or 0)
+            inc_tot = int(inc_tokens.get("total") or 0) if isinstance(inc_tokens, Mapping) else 0
+            if (
+                isinstance(inc_by_model, Mapping)
+                and inc_by_model
+                and inc_tot > 0
+                and (
+                    not t_entry.get("usage_available")
+                    or tprof.get("coverage") == "complete"
+                    or inc_tot >= cur_tot
+                )
+            ):
+                t_cli = str(t_entry.get("cli") or tprof.get("cli") or "").strip().lower()
+                priced_live = _price_by_model_map(inc_by_model, pricing, t_cli)
+                t_entry["tokens"] = inc_tokens
+                t_entry["weighted_tokens"] = priced_live.get("weighted_tokens")
+                t_entry["weight_source"] = priced_live.get("weight_source")
+                t_entry["models_used"] = priced_live["models_used"]
+                t_entry["unpriced_models"] = priced_live["unpriced_models"]
+                t_entry["has_unpriced"] = priced_live["has_unpriced"]
+                t_entry["quota_only_pricing"] = bool(priced_live.get("quota_only_pricing"))
+                t_entry["cost_status"] = priced_live.get("cost_status")
+                t_entry["cost_label"] = priced_live.get("cost_label")
+                t_entry["cost_known_usd"] = priced_live["cost_known_usd"]
+                t_entry["cost_usd"] = priced_live["cost_usd"]
+                t_entry["by_model"] = priced_live["by_model"]
+                t_entry["usage_available"] = True
+                t_entry["tokens_known"] = True
+                t_entry["usage_status"] = "unpriced" if priced_live["has_unpriced"] else "streaming"
+                t_entry["usage_label"] = None
+                t_entry["observation_quality"] = "partial"
+                t_entry["in_progress"] = True
+                t_entry["frozen"] = False
+                live_model = tprof.get("model") or (
+                    priced_live["models_used"][0] if priced_live["models_used"] else None
+                )
+                if not t_entry.get("model") and isinstance(live_model, str) and live_model.strip():
+                    t_entry["model"] = live_model.strip()
+                    new_pool = _canonical_pool_name(t_cli, None, model=t_entry["model"])
+                    pool_by_tid[tid_str] = new_pool
+                    t_entry["weekly_share_pool"] = new_pool
+                for um in priced_live["unpriced_models"]:
+                    um_tok = inc_by_model.get(um, {}).get("total", 0)
+                    _record_unpriced_seen(
+                        unpriced_index,
+                        cli=t_cli,
+                        model=um,
+                        tokens=um_tok,
+                        task_id=tid_str,
+                        session_key=t_raw.get("session_key") if isinstance(t_raw.get("session_key"), str) else None,
+                    )
+
     # Build verified same-account pool aliases (only when tasks or main sessions exist; 0 opens on empty state)
     pool_home_aliases: dict[tuple[str, str], str] = {}
     if tasks_usage or all_main_profiles_internal:
@@ -11591,6 +12682,32 @@ def compute_usage_snapshot(
         for hk_sk, prof in sorted(historical_main_profiles.items())
     }
 
+    # v0.9.4 round 2: incremental 24h main-session turns, relative instrument thresholds & quota forecasts
+    session_turns_24h = _ingest_main_session_turns_24h(
+        state_dir=eff_state_dir,
+        sessions_raw=sessions_raw,
+        cards_raw=cards_raw,
+        terminals_raw=terminals_raw,
+        now_dt=now_dt,
+        default_agy_home=agy_default_home_p,
+    )
+    for sk, t24 in session_turns_24h.items():
+        if sk in exported_main_sessions:
+            exported_main_sessions[sk]["turns_24h"] = t24
+
+    instrument_thresholds = compute_instrument_thresholds(
+        tasks_usage=tasks_usage,
+        tasks_raw=tasks_raw,
+        main_profiles=all_main_profiles_internal,
+        now_dt=now_dt,
+    )
+    _record_and_forecast_quota_windows(
+        state_dir=eff_state_dir,
+        providers_map=providers_map,
+        weekly_history=quota_history,
+        now_dt=now_dt,
+    )
+
     # T5: asynchronous LiteLLM offline pricing refresh when unpriced models have usage or table >30d old
     has_active_usage = bool(tasks_usage) or bool(exported_main_sessions)
     maybe_refresh_litellm_pricing_async(
@@ -11628,9 +12745,12 @@ def compute_usage_snapshot(
         "works": works_usage,
         "pool_calibrations": pool_calibrations,
         "main_sessions": exported_main_sessions,
+        "session_turns_24h": session_turns_24h,
+        "instrument_thresholds": instrument_thresholds,
         "historical_accounts": exported_historical_accounts,
         "historical_legacy": historical_legacy,
         "backfill_stats": backfill_stats,
+        "task_ingest_stats": task_ingest_stats,
         "pricing": {
             "schemaVersion": pricing["schemaVersion"],
             "pricing_revision": pricing.get("pricing_revision"),
@@ -11651,6 +12771,741 @@ def compute_usage_snapshot(
         pass
 
     return snapshot_payload
+
+
+# ---------------------------------------------------------------------------
+# 7b. Main-session 24h turns (incremental), relative instrument thresholds,
+#     and quota exhaustion forecast (v0.9.4 round 2)
+# ---------------------------------------------------------------------------
+
+MAIN_TURNS_CURSORS_FILENAME = "main_turns_cursors.json"
+MAIN_TURNS_BACKWARD_CHUNK_BYTES = 512 * 1024
+MAIN_TURNS_MAX_BACKWARD_BYTES = 128 * 1024 * 1024  # Bounded safety cap for giant files
+MAIN_TURNS_RETENTION_SECONDS = 48 * 3600
+MAIN_TURNS_WINDOW_SECONDS = 24 * 3600
+INSTRUMENT_THRESHOLD_WINDOW_SECONDS = 7 * 86400
+INSTRUMENT_THRESHOLD_MIN_SAMPLES = 10
+INSTRUMENT_FALLBACK_RATE_P50 = 6000.0
+INSTRUMENT_FALLBACK_RATE_P75 = 8000.0
+INSTRUMENT_FALLBACK_TOTAL_P75 = 500000.0
+QUOTA_5H_HISTORY_FILENAME = "quota_5h_history.json"
+
+
+def _extract_main_turn_timestamp(cli: str, raw_line: bytes) -> float | None:
+    """Return epoch seconds if raw_line is a genuine human user turn for cli, else None."""
+    stripped = raw_line.strip()
+    if not stripped:
+        return None
+    if cli == "claude":
+        if b'"user"' not in stripped:
+            return None
+    elif cli == "codex":
+        if b"UserMessage" not in stripped and b'"user"' not in stripped:
+            return None
+    elif cli == "agy":
+        if b"USER_EXPLICIT" not in stripped:
+            return None
+    else:
+        return None
+
+    try:
+        rec = json.loads(stripped.decode("utf-8", errors="replace"))
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(rec, Mapping):
+        return None
+
+    from .transcripts import (
+        _extract_agy_user_text,
+        _extract_claude_user_text,
+        _extract_codex_response_text,
+        _extract_codex_user_event_text,
+        _is_codex_user_message_event,
+        _is_codex_user_response_item,
+    )
+
+    if cli == "claude":
+        if (
+            rec.get("type") != "user"
+            or rec.get("isMeta")
+            or rec.get("isCompactSummary")
+            or rec.get("isSidechain")
+            or rec.get("is_sidechain")
+            or rec.get("isSynthetic")
+        ):
+            return None
+        raw_origin = rec.get("origin")
+        if isinstance(raw_origin, Mapping):
+            origin = str(raw_origin.get("kind") or "").strip().lower()
+        else:
+            origin = str(raw_origin or rec.get("source") or "").strip().lower()
+        if origin and origin not in ("user", "interactive", "human", "tui", "cli_user"):
+            return None
+        text = _extract_claude_user_text(dict(rec))
+        if not text:
+            return None
+        low = text.lstrip().lower()
+        if any(
+            low.startswith(p)
+            for p in (
+                "<task-notification>",
+                "<system-reminder>",
+                "<scheduled-task",
+                "<subagent",
+                "<channel",
+                "<local-command-",
+                "<command-name>",
+            )
+        ):
+            return None
+        ts_dt = _parse_timestamp(rec.get("timestamp"))
+        return ts_dt.timestamp() if ts_dt is not None else None
+
+    if cli == "codex":
+        if _is_codex_user_message_event(dict(rec)):
+            if not _extract_codex_user_event_text(dict(rec)):
+                return None
+            ts_dt = _parse_timestamp(rec.get("timestamp"))
+            return ts_dt.timestamp() if ts_dt is not None else None
+        if _is_codex_user_response_item(dict(rec)):
+            payload = rec.get("payload")
+            if not isinstance(payload, Mapping):
+                return None
+            if not _extract_codex_response_text(dict(payload), skip_system_wrappers=True):
+                return None
+            ts_dt = _parse_timestamp(rec.get("timestamp"))
+            return ts_dt.timestamp() if ts_dt is not None else None
+        return None
+
+    # agy
+    if rec.get("type") == "USER_INPUT" and rec.get("source") == "USER_EXPLICIT":
+        if not _extract_agy_user_text(dict(rec)):
+            return None
+        ts_dt = _parse_timestamp(rec.get("created_at") or rec.get("timestamp"))
+        return ts_dt.timestamp() if ts_dt is not None else None
+    return None
+
+
+def _extract_line_any_timestamp(raw_line: bytes) -> float | None:
+    """Fast timestamp extraction from conversational JSONL lines for backward early-stop checks."""
+    if b"timestamp" not in raw_line and b"created_at" not in raw_line:
+        return None
+    if b"file-history-snapshot" in raw_line or b"compact" in raw_line:
+        return None
+    try:
+        rec = json.loads(raw_line.decode("utf-8", errors="replace"))
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(rec, Mapping):
+        return None
+    rtype = str(rec.get("type") or "")
+    if rtype in ("file-history-snapshot", "summary", "system"):
+        return None
+    dt = _parse_timestamp(rec.get("timestamp") or rec.get("created_at"))
+    return dt.timestamp() if dt is not None else None
+
+
+def _scan_transcript_turns_backward(
+    cli: str,
+    tpath: Path,
+    *,
+    stop_before_ts: float,
+    file_size: int,
+) -> list[float]:
+    """Stream backward in bounded chunks from EOF, stopping once timestamps pass stop_before_ts."""
+    found: list[float] = []
+    seen_bucket_keys: set[int] = set()
+    bytes_scanned = 0
+    pos = file_size
+    carry = b""
+
+    with open(tpath, "rb") as fh:
+        while pos > 0 and bytes_scanned < MAIN_TURNS_MAX_BACKWARD_BYTES:
+            read_len = min(MAIN_TURNS_BACKWARD_CHUNK_BYTES, pos)
+            pos -= read_len
+            fh.seek(pos)
+            chunk = fh.read(read_len)
+            if not chunk:
+                break
+            bytes_scanned += len(chunk)
+            buf = chunk + carry
+            lines = buf.splitlines()
+            if pos > 0 and lines:
+                carry = lines[0]
+                lines = lines[1:]
+            else:
+                carry = b""
+
+            chunk_oldest_ts: float | None = None
+            for raw_line in reversed(lines):
+                turn_ts = _extract_main_turn_timestamp(cli, raw_line)
+                if turn_ts is not None:
+                    if chunk_oldest_ts is None or turn_ts < chunk_oldest_ts:
+                        chunk_oldest_ts = turn_ts
+                    if turn_ts >= stop_before_ts:
+                        # Dedup Codex event_msg + response_item emitted within same second
+                        bkey = int(turn_ts) if cli == "codex" else int(round(turn_ts * 1000))
+                        if bkey not in seen_bucket_keys:
+                            seen_bucket_keys.add(bkey)
+                            found.append(round(turn_ts, 3))
+            # Check earliest line of chunk for early-stop once older than stop_before_ts
+            if chunk_oldest_ts is None and lines:
+                for probe in lines[:6]:
+                    pts = _extract_line_any_timestamp(probe)
+                    if pts is not None:
+                        chunk_oldest_ts = pts
+                        break
+            if chunk_oldest_ts is not None and chunk_oldest_ts < stop_before_ts:
+                break
+
+        if pos == 0 and carry:
+            turn_ts = _extract_main_turn_timestamp(cli, carry)
+            if turn_ts is not None and turn_ts >= stop_before_ts:
+                bkey = int(turn_ts) if cli == "codex" else int(round(turn_ts * 1000))
+                if bkey not in seen_bucket_keys:
+                    seen_bucket_keys.add(bkey)
+                    found.append(round(turn_ts, 3))
+
+    found.sort()
+    return found
+
+
+def _ingest_main_session_turns_24h(
+    *,
+    state_dir: Path,
+    sessions_raw: Mapping[str, Any],
+    cards_raw: Any,
+    terminals_raw: Mapping[str, Any] | None,
+    now_dt: datetime,
+    default_agy_home: Path | None = None,
+) -> dict[str, int]:
+    """Incremental cursor-based 24h user-turn counter for main/card sessions across all CLIs."""
+    if not sessions_raw:
+        return {}
+    now_sec = now_dt.timestamp()
+    cut_24h = now_sec - MAIN_TURNS_WINDOW_SECONDS
+    cut_retain = now_sec - MAIN_TURNS_RETENTION_SECONDS
+    stop_before = cut_24h - 3600.0  # 25h safety buffer for out-of-order writes
+
+    card_member_skeys = _collect_card_member_session_keys(cards_raw, terminals_raw)
+    cursors_path = _rates_root(state_dir) / MAIN_TURNS_CURSORS_FILENAME
+    _, raw_doc, err = _read_json_dict_optional(cursors_path)
+    if err is not None or not isinstance(raw_doc, Mapping) or not isinstance(raw_doc.get("sessions"), Mapping):
+        saved_sessions: dict[str, dict[str, Any]] = {}
+    else:
+        saved_sessions = {
+            str(k): dict(v)
+            for k, v in raw_doc["sessions"].items()
+            if isinstance(k, str) and isinstance(v, Mapping)
+        }
+
+    turns_24h_by_skey: dict[str, int] = {}
+    changed = False
+
+    for skey, srec in sorted(sessions_raw.items()):
+        if not isinstance(srec, Mapping):
+            continue
+        skey_str = str(skey)
+        cli = str(srec.get("cli") or "").strip().lower()
+        if cli not in ("claude", "codex", "agy"):
+            continue
+        if srec.get("kind") == "native_subagent" or srec.get("is_native_subagent"):
+            continue
+        is_managed = bool(
+            skey_str in card_member_skeys
+            or srec.get("card_id")
+            or srec.get("term_id")
+            or srec.get("managed")
+            or srec.get("launcher")
+        )
+        if not is_managed:
+            continue
+        if bool(srec.get("closed")) and skey_str not in card_member_skeys:
+            continue
+
+        raw_tp = srec.get("transcript_path")
+        tpath: Path | None = None
+        if isinstance(raw_tp, str) and raw_tp.strip():
+            cand = Path(raw_tp.strip())
+            tpath = _resolve_agy_transcript_path(cand) if cli == "agy" else cand
+        elif cli == "agy" and default_agy_home is not None:
+            sid = str(srec.get("session_id") or "").strip()
+            if sid:
+                tpath = _find_agy_transcript_by_sid(default_agy_home, sid)
+        if tpath is None or not tpath.is_file():
+            continue
+
+        try:
+            st = tpath.stat()
+            file_size = int(st.st_size)
+            mtime_ns = int(getattr(st, "st_mtime_ns", int(st.st_mtime * 1_000_000_000)))
+        except OSError:
+            continue
+
+        cur = saved_sessions.get(skey_str)
+        tp_str = str(tpath)
+        if (
+            isinstance(cur, Mapping)
+            and cur.get("transcript_path") == tp_str
+            and int(cur.get("file_size") or -1) == file_size
+            and int(cur.get("file_mtime_ns") or -1) == mtime_ns
+            and isinstance(cur.get("turn_timestamps"), list)
+        ):
+            ts_list = [float(x) for x in cur["turn_timestamps"] if _finite_nonneg_float(x) is not None]
+            turns_24h_by_skey[skey_str] = sum(1 for ts in ts_list if ts >= cut_24h)
+            continue
+
+        try:
+            head_len = min(1024, file_size)
+            with open(tpath, "rb") as hfh:
+                head_bytes = hfh.read(head_len)
+            head_sha16 = hashlib.sha256(head_bytes).hexdigest()[:16]
+        except OSError:
+            continue
+
+        can_append = (
+            isinstance(cur, Mapping)
+            and cur.get("transcript_path") == tp_str
+            and cur.get("head_sha16") == head_sha16
+            and int(cur.get("head_len") or 0) == head_len
+            and isinstance(cur.get("turn_timestamps"), list)
+            and 0 <= int(cur.get("offset") or -1) <= file_size
+        )
+
+        if can_append:
+            prev_offset = int(cur["offset"])
+            ts_list = [
+                float(x)
+                for x in cur["turn_timestamps"]
+                if _finite_nonneg_float(x) is not None and float(x) >= cut_retain
+            ]
+            seen_keys = {int(t) if cli == "codex" else int(round(t * 1000)) for t in ts_list}
+            if file_size > prev_offset:
+                try:
+                    with open(tpath, "rb") as afh:
+                        afh.seek(prev_offset)
+                        new_data = afh.read(min(file_size - prev_offset, 16 * 1024 * 1024))
+                    for raw_line in new_data.splitlines():
+                        turn_ts = _extract_main_turn_timestamp(cli, raw_line)
+                        if turn_ts is not None and turn_ts >= cut_retain:
+                            bkey = int(turn_ts) if cli == "codex" else int(round(turn_ts * 1000))
+                            if bkey not in seen_keys:
+                                seen_keys.add(bkey)
+                                ts_list.append(round(turn_ts, 3))
+                except OSError:
+                    continue
+            ts_list.sort()
+        else:
+            try:
+                ts_list = _scan_transcript_turns_backward(
+                    cli,
+                    tpath,
+                    stop_before_ts=stop_before,
+                    file_size=file_size,
+                )
+            except OSError:
+                continue
+
+        saved_sessions[skey_str] = {
+            "transcript_path": tp_str,
+            "file_size": file_size,
+            "file_mtime_ns": mtime_ns,
+            "head_sha16": head_sha16,
+            "head_len": head_len,
+            "offset": file_size,
+            "turn_timestamps": [t for t in ts_list if t >= cut_retain][-2000:],
+            "updated_at": _to_utc_iso(now_dt),
+        }
+        changed = True
+        turns_24h_by_skey[skey_str] = sum(1 for ts in ts_list if ts >= cut_24h)
+
+    if changed:
+        # Prune stale cursors older than 8 days
+        for old_sk in list(saved_sessions.keys()):
+            upd_dt = _parse_timestamp(saved_sessions[old_sk].get("updated_at"))
+            if upd_dt is not None and (now_sec - upd_dt.timestamp()) > CLAUDE_RATE_CYCLE_RETENTION_SECONDS:
+                saved_sessions.pop(old_sk, None)
+        try:
+            _atomic_write_json_fast(
+                cursors_path,
+                {
+                    "schemaVersion": 1,
+                    "updated_at": _to_utc_iso(now_dt),
+                    "sessions": saved_sessions,
+                },
+            )
+        except (LivePathBlockedError, OSError):
+            pass
+
+    return turns_24h_by_skey
+
+
+def _percentile_sorted(sorted_vals: Sequence[float], q: float) -> float:
+    if not sorted_vals:
+        return 0.0
+    n = len(sorted_vals)
+    if n == 1:
+        return float(sorted_vals[0])
+    pos = max(0.0, min(float(n - 1), q * (n - 1)))
+    lo = int(math.floor(pos))
+    hi = min(n - 1, lo + 1)
+    frac = pos - lo
+    return float(sorted_vals[lo] * (1.0 - frac) + sorted_vals[hi] * frac)
+
+
+def compute_instrument_thresholds(
+    *,
+    tasks_usage: Mapping[str, Any],
+    tasks_raw: Mapping[str, Any],
+    main_profiles: Mapping[str, Any],
+    now_dt: datetime,
+    window_sec: float = INSTRUMENT_THRESHOLD_WINDOW_SECONDS,
+) -> dict[str, dict[str, Any]]:
+    """Compute per-CLI relative thresholds (p50/p75 active rates, p75 finished totals) with fixed fallbacks (<10 samples)."""
+    now_sec = now_dt.timestamp()
+    cutoff = now_sec - window_sec
+    rates_by_cli: dict[str, list[float]] = {"claude": [], "codex": [], "agy": []}
+    totals_by_cli: dict[str, list[float]] = {"claude": [], "codex": [], "agy": []}
+
+    def _collect_buckets(cli: str, obj: Mapping[str, Any]) -> None:
+        if cli not in rates_by_cli:
+            return
+        for key, step in (("buckets_5m", 300), ("buckets_1m", 60), ("buckets_15m", 900)):
+            b = obj.get(key)
+            if isinstance(b, list) and b:
+                for pt in b:
+                    if not isinstance(pt, (list, tuple)) or len(pt) < 2:
+                        continue
+                    ts = _finite_nonneg_float(pt[0])
+                    wt = _finite_nonneg_float(pt[1])
+                    if ts is None or wt is None or wt <= 0.0 or ts < cutoff:
+                        continue
+                    if ts + step > now_sec:
+                        continue
+                    rates_by_cli[cli].append((wt * 60.0) / float(step))
+                break
+
+    for tid, t_usage in tasks_usage.items():
+        if not isinstance(t_usage, Mapping):
+            continue
+        cli = str(t_usage.get("cli") or "").strip().lower()
+        if cli in ("claude_note", "claude_handoff", "note_only"):
+            cli = "claude"
+        if cli not in rates_by_cli:
+            continue
+        _collect_buckets(cli, t_usage)
+        t_raw = tasks_raw.get(tid) if isinstance(tasks_raw, Mapping) else None
+        status = str((t_raw or {}).get("status") or "").strip().lower()
+        if status in _TERMINAL_TASK_STATUSES:
+            ref_dt = _parse_timestamp(
+                (t_raw or {}).get("ended_at")
+                or (t_raw or {}).get("updated_at")
+                or (t_raw or {}).get("created_at")
+            )
+            if ref_dt is None or ref_dt.timestamp() >= cutoff:
+                tok_obj = t_usage.get("tokens")
+                tot_val = (
+                    _finite_nonneg_float(tok_obj.get("total"))
+                    if isinstance(tok_obj, Mapping)
+                    else None
+                )
+                if tot_val is None or tot_val <= 0.0:
+                    tot_val = _finite_nonneg_float(t_usage.get("weighted_tokens"))
+                if tot_val is not None and tot_val > 0.0:
+                    totals_by_cli[cli].append(tot_val)
+
+    for prof in main_profiles.values():
+        if not isinstance(prof, Mapping):
+            continue
+        cli = str(prof.get("cli") or "").strip().lower()
+        if cli in rates_by_cli:
+            _collect_buckets(cli, prof)
+
+    out: dict[str, dict[str, Any]] = {}
+    for cli in ("claude", "codex", "agy"):
+        r_vals = sorted(rates_by_cli[cli])
+        t_vals = sorted(totals_by_cli[cli])
+        has_rate = len(r_vals) >= INSTRUMENT_THRESHOLD_MIN_SAMPLES
+        has_total = len(t_vals) >= INSTRUMENT_THRESHOLD_MIN_SAMPLES
+        out[cli] = {
+            "rate_p50": round(_percentile_sorted(r_vals, 0.50), 1) if has_rate else INSTRUMENT_FALLBACK_RATE_P50,
+            "rate_p75": round(_percentile_sorted(r_vals, 0.75), 1) if has_rate else INSTRUMENT_FALLBACK_RATE_P75,
+            "total_p75": round(_percentile_sorted(t_vals, 0.75), 1) if has_total else INSTRUMENT_FALLBACK_TOTAL_P75,
+            "rate_samples": len(r_vals),
+            "total_samples": len(t_vals),
+            "fallback_rate": not has_rate,
+            "fallback_total": not has_total,
+        }
+    return out
+
+
+def compute_quota_window_forecast(
+    samples: Sequence[Mapping[str, Any]],
+    *,
+    used_percent: float | None,
+    resets_at_iso: str | None,
+    now_dt: datetime,
+    is_weekly: bool = True,
+) -> dict[str, Any] | None:
+    """Project exhaustion time from recorded quota history samples.
+
+    Returns a dict ONLY when current pace exhausts the window BEFORE resets_at_iso
+    and recorded history has sufficient sample count & time span; otherwise None.
+    """
+    if used_percent is None or not resets_at_iso:
+        return None
+    used_f = _clamp_pct(used_percent)
+    if used_f is None or used_f >= 100.0:
+        return None
+    reset_dt = _parse_timestamp(resets_at_iso)
+    if reset_dt is None:
+        return None
+    now_sec = now_dt.timestamp()
+    reset_sec = reset_dt.timestamp()
+    if reset_sec <= now_sec:
+        return None
+
+    lookback_sec = 48 * 3600.0 if is_weekly else 4 * 3600.0
+    min_span_sec = 1800.0 if is_weekly else 900.0
+
+    pts: list[tuple[float, float]] = []
+    for smp in samples:
+        if not isinstance(smp, Mapping):
+            continue
+        dt = _parse_timestamp(smp.get("observed_at") or smp.get("snapshot_at"))
+        pct = _clamp_pct(smp.get("used_percent"))
+        if dt is None or pct is None:
+            continue
+        ts = dt.timestamp()
+        if ts > now_sec + 60.0:
+            continue
+        pts.append((ts, float(pct)))
+
+    if len(pts) < 2:
+        return None
+    pts.sort(key=lambda item: item[0])
+
+    # Prefer recent lookback window; fall back to full reset-cycle samples if lookback too short
+    recent = [p for p in pts if p[0] >= now_sec - lookback_sec]
+    chosen = recent if (len(recent) >= 2 and (recent[-1][0] - recent[0][0]) >= min_span_sec) else pts
+    span_sec = chosen[-1][0] - chosen[0][0]
+    if len(chosen) < 2 or span_sec < min_span_sec:
+        return None
+
+    delta_pct = chosen[-1][1] - chosen[0][1]
+    if delta_pct <= 0.1:
+        return None
+    rate_pct_per_hr = delta_pct / (span_sec / 3600.0)
+    if rate_pct_per_hr <= 0.0:
+        return None
+
+    remaining_pct = max(0.0, 100.0 - used_f)
+    hours_left = remaining_pct / rate_pct_per_hr
+    exhaust_sec = now_sec + hours_left * 3600.0
+    # Only emit forecast when projected exhaustion occurs strictly BEFORE reset!
+    if exhaust_sec >= reset_sec - 60.0:
+        return None
+
+    exhaust_dt = datetime.fromtimestamp(exhaust_sec, tz=timezone.utc)
+    return {
+        "exhaust_at_iso": _to_utc_iso(exhaust_dt),
+        "hours_remaining": round(hours_left, 2),
+        "rate_pct_per_hr": round(rate_pct_per_hr, 3),
+        "sample_count": len(chosen),
+        "span_hours": round(span_sec / 3600.0, 2),
+    }
+
+
+def _load_5h_quota_history(state_dir: Path) -> dict[str, Any]:
+    hpath = _usage_dir(state_dir) / QUOTA_5H_HISTORY_FILENAME
+    if not hpath.is_file():
+        return {"schemaVersion": 1, "buckets": {}}
+    exists, parsed, err = _read_json_dict_optional(hpath)
+    if not exists or err is not None or not isinstance(parsed, Mapping):
+        return {"schemaVersion": 1, "buckets": {}}
+    raw_b = parsed.get("buckets")
+    return {
+        "schemaVersion": 1,
+        "buckets": dict(raw_b) if isinstance(raw_b, Mapping) else {},
+    }
+
+
+def _record_and_forecast_quota_windows(
+    *,
+    state_dir: Path,
+    providers_map: dict[str, Any],
+    weekly_history: Mapping[str, Any],
+    now_dt: datetime,
+) -> None:
+    """Record 5h samples in quota_5h_history.json and attach forecasts to provider windows."""
+    now_sec = now_dt.timestamp()
+    hist_5h = _load_5h_quota_history(state_dir)
+    buckets_5h: dict[str, dict[str, Any]] = hist_5h.setdefault("buckets", {})
+    changed_5h = False
+
+    def _upsert_5h(cli: str, home_key: str, pool_key: str, win: Mapping[str, Any], obs_iso: str | None) -> list[dict[str, Any]]:
+        nonlocal changed_5h
+        resets_iso = win.get("resets_at_iso")
+        used = _clamp_pct(win.get("used_percent"))
+        if not isinstance(resets_iso, str) or not resets_iso.strip() or used is None:
+            return []
+        rk = _canonical_reset_cycle_key(resets_iso) or resets_iso.strip()
+        bkey = f"{cli}|{home_key}|{pool_key}|{rk}"
+        bucket = buckets_5h.get(bkey)
+        if not isinstance(bucket, dict):
+            bucket = {
+                "cli": cli,
+                "home_key": home_key,
+                "pool_key": pool_key,
+                "reset_key": rk,
+                "resets_at_iso": resets_iso,
+                "samples": [],
+            }
+            buckets_5h[bkey] = bucket
+        samples: list[dict[str, Any]] = [
+            s for s in (bucket.get("samples") or []) if isinstance(s, dict)
+        ]
+        eff_obs = obs_iso or _to_utc_iso(now_dt)
+        obs_dt = _parse_timestamp(eff_obs)
+        if obs_dt is not None:
+            eff_iso = _to_utc_iso(obs_dt)
+            if not samples or samples[-1].get("observed_at") != eff_iso or float(samples[-1].get("used_percent", -1)) != round(float(used), 4):
+                samples.append({"observed_at": eff_iso, "used_percent": round(float(used), 4)})
+                samples = samples[-80:]
+                bucket["samples"] = samples
+                changed_5h = True
+        return samples
+
+    def _matching_weekly_samples(cli: str, home_key: str, pool_key: str, resets_iso: str | None) -> list[Mapping[str, Any]]:
+        if not resets_iso:
+            return []
+        rk = _canonical_reset_cycle_key(resets_iso) or resets_iso.strip()
+        raw_b = weekly_history.get("buckets") if isinstance(weekly_history, Mapping) else None
+        if not isinstance(raw_b, Mapping):
+            return []
+        out_samples: list[Mapping[str, Any]] = []
+        for bval in raw_b.values():
+            if not isinstance(bval, Mapping):
+                continue
+            if str(bval.get("cli") or "").lower() != cli:
+                continue
+            if str(bval.get("pool_key") or "default").lower() != pool_key.lower():
+                continue
+            b_hk = str(bval.get("home_key") or bval.get("account_key") or "default")
+            if home_key and b_hk not in (home_key, "default"):
+                continue
+            b_rk = _canonical_reset_cycle_key(bval.get("resets_at_iso") or bval.get("reset_key"))
+            if b_rk and rk and b_rk != rk:
+                continue
+            for smp in bval.get("samples") or []:
+                if isinstance(smp, Mapping):
+                    out_samples.append(smp)
+        return out_samples
+
+    # Claude
+    cl = providers_map.get("claude")
+    if isinstance(cl, dict) and cl.get("available"):
+        hk = str(cl.get("home_key") or "default")
+        if isinstance(cl.get("seven_day"), dict):
+            w7 = cl["seven_day"]
+            fc7 = compute_quota_window_forecast(
+                _matching_weekly_samples("claude", hk, "claude", w7.get("resets_at_iso")),
+                used_percent=w7.get("used_percent"),
+                resets_at_iso=w7.get("resets_at_iso"),
+                now_dt=now_dt,
+                is_weekly=True,
+            )
+            if fc7:
+                w7["forecast"] = fc7
+        if isinstance(cl.get("five_hour"), dict):
+            w5 = cl["five_hour"]
+            s5 = _upsert_5h("claude", hk, "claude", w5, w5.get("observed_at") or cl.get("captured_at"))
+            fc5 = compute_quota_window_forecast(
+                s5,
+                used_percent=w5.get("used_percent"),
+                resets_at_iso=w5.get("resets_at_iso"),
+                now_dt=now_dt,
+                is_weekly=False,
+            )
+            if fc5:
+                w5["forecast"] = fc5
+
+    # Codex
+    cx = providers_map.get("codex")
+    if isinstance(cx, dict) and cx.get("available"):
+        hk = str(cx.get("home_key") or "default")
+        pk = _canonical_pool_name("codex", cx.get("limit_id"))
+        if isinstance(cx.get("weekly"), dict):
+            w7 = cx["weekly"]
+            fc7 = compute_quota_window_forecast(
+                _matching_weekly_samples("codex", hk, pk, w7.get("resets_at_iso")),
+                used_percent=w7.get("used_percent"),
+                resets_at_iso=w7.get("resets_at_iso"),
+                now_dt=now_dt,
+                is_weekly=True,
+            )
+            if fc7:
+                w7["forecast"] = fc7
+        if isinstance(cx.get("five_hour"), dict):
+            w5 = cx["five_hour"]
+            s5 = _upsert_5h("codex", hk, pk, w5, cx.get("snapshot_at") or cx.get("captured_at"))
+            fc5 = compute_quota_window_forecast(
+                s5,
+                used_percent=w5.get("used_percent"),
+                resets_at_iso=w5.get("resets_at_iso"),
+                now_dt=now_dt,
+                is_weekly=False,
+            )
+            if fc5:
+                w5["forecast"] = fc5
+
+    # agy
+    ag = providers_map.get("agy")
+    if isinstance(ag, dict) and ag.get("available") and isinstance(ag.get("groups"), list):
+        hk = str(ag.get("home_key") or "default")
+        for grp in ag["groups"]:
+            if not isinstance(grp, dict):
+                continue
+            pk = _canonical_pool_name("agy", grp.get("id") or grp.get("name"))
+            if isinstance(grp.get("weekly"), dict):
+                w7 = grp["weekly"]
+                fc7 = compute_quota_window_forecast(
+                    _matching_weekly_samples("agy", hk, pk, w7.get("resets_at_iso")),
+                    used_percent=w7.get("used_percent"),
+                    resets_at_iso=w7.get("resets_at_iso"),
+                    now_dt=now_dt,
+                    is_weekly=True,
+                )
+                if fc7:
+                    w7["forecast"] = fc7
+            if isinstance(grp.get("five_hour"), dict):
+                w5 = grp["five_hour"]
+                s5 = _upsert_5h("agy", hk, pk, w5, ag.get("captured_at"))
+                fc5 = compute_quota_window_forecast(
+                    s5,
+                    used_percent=w5.get("used_percent"),
+                    resets_at_iso=w5.get("resets_at_iso"),
+                    now_dt=now_dt,
+                    is_weekly=False,
+                )
+                if fc5:
+                    w5["forecast"] = fc5
+
+    # Prune expired 5h buckets older than 12 hours
+    for bk in list(buckets_5h.keys()):
+        b = buckets_5h[bk]
+        rdt = _parse_timestamp((b or {}).get("resets_at_iso"))
+        if rdt is not None and rdt.timestamp() < now_sec - 12 * 3600.0:
+            buckets_5h.pop(bk, None)
+            changed_5h = True
+    if changed_5h:
+        try:
+            _atomic_write_json_fast(
+                _usage_dir(state_dir) / QUOTA_5H_HISTORY_FILENAME,
+                {"schemaVersion": 1, "updated_at": _to_utc_iso(now_dt), "buckets": buckets_5h},
+            )
+        except (LivePathBlockedError, OSError):
+            pass
 
 
 # ---------------------------------------------------------------------------

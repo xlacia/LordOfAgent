@@ -43,6 +43,12 @@ import {
   SettingsDeepLink,
 } from "./types";
 import { UiAuthServer } from "./uiAuthServer";
+import {
+  initUiStyleStore,
+  resolveConfiguredUiStyle,
+  ScoreWindowHours,
+  UiStyle,
+} from "./uiStyle";
 import { TaskUnreadStore } from "./unreadStore";
 import {
   buildEffectiveWorksView,
@@ -756,6 +762,16 @@ export function activate(
   );
 
   let monitorPanel!: MonitorPanelManager;
+  let sidebarProvider!: SidebarProvider;
+  initUiStyleStore(context.globalState);
+  const syncUiStyleAcrossViews = (nextStyle: UiStyle): void => {
+    sidebarProvider?.setUiStyle(nextStyle);
+    monitorPanel?.setUiStyle(nextStyle);
+  };
+  const syncScoreWindowAcrossViews = (nextHours: ScoreWindowHours): void => {
+    sidebarProvider?.setScoreWindowHours(nextHours);
+    monitorPanel?.setScoreWindowHours(nextHours);
+  };
   const settingsPanel = new SettingsPanelManager(
     context.extensionUri,
     hubClient,
@@ -763,6 +779,7 @@ export function activate(
       memento: context.globalState,
       getExtensionVersion: () => extVersion,
       configDir: hubClient.getConfigDir(),
+      onUiStyleChanged: syncUiStyleAcrossViews,
       onConfigApplied: async () => {
         clearCodexNoDaemonProbeCache();
         refreshHubClientConfig({ forceProfile: true });
@@ -783,7 +800,7 @@ export function activate(
     }
   );
 
-  const sidebarProvider = new SidebarProvider(
+  sidebarProvider = new SidebarProvider(
     hubClient,
     terminalManager,
     previewManager,
@@ -795,6 +812,8 @@ export function activate(
       memento: context.globalState,
       readonlyProvider,
       unreadStore,
+      onUiStyleChanged: syncUiStyleAcrossViews,
+      onScoreWindowChanged: syncScoreWindowAcrossViews,
       onAfterTaskOpen: () => {
         monitorPanel.refresh();
       },
@@ -810,12 +829,24 @@ export function activate(
   monitorPanel = new MonitorPanelManager(context.extensionUri, hubClient, {
     unreadStore,
     memento: context.globalState,
+    onUiStyleChanged: syncUiStyleAcrossViews,
+    onScoreWindowChanged: syncScoreWindowAcrossViews,
+    onUsageSnapshotUpdated: (snap) => {
+      sidebarProvider.setUsageSnapshot(snap);
+    },
+    onStateMutated: async () => {
+      await refreshAll({ allowPopups: false });
+    },
+    onForwardSidebarAction: async (msg) => {
+      await sidebarProvider.handleMessage(msg);
+    },
     onOpenTask: async (taskId: string) => {
       await sidebarProvider.openTask(taskId);
     },
     onOpenSession: async (sessionKey: string) => {
       await sidebarProvider.openMember(sessionKey);
     },
+    getBusyTermIds: () => terminalManager.getBusyTermIds(),
     getUsageSnapshot: (opts) =>
       typeof hubClient.usageSnapshot === "function"
         ? hubClient.usageSnapshot(opts)
@@ -827,6 +858,12 @@ export function activate(
     onSendToTask: sendTaskMessageFromUi,
   });
   notificationManager.setMonitorPanel(monitorPanel);
+  context.subscriptions.push(
+    terminalManager.onDidChangeTitleActivity(() => {
+      sidebarProvider.refreshActivity();
+      monitorPanel.scheduleRefresh();
+    })
+  );
 
   const bindWatcher = (watcher: StateWatcher) => {
     watcher.on("change", () => {
@@ -1163,6 +1200,9 @@ export function activate(
       void refreshAll({ allowPopups: false });
     }),
     vscode.workspace.onDidChangeConfiguration((e) => {
+      if (e.affectsConfiguration("lordOfAgent.uiStyle")) {
+        syncUiStyleAcrossViews(resolveConfiguredUiStyle());
+      }
       const hubConfigChanged =
         e.affectsConfiguration("lordOfAgent.stateDir") ||
         e.affectsConfiguration("lordOfAgent.pythonPath") ||

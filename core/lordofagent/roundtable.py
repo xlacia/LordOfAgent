@@ -90,6 +90,7 @@ from .schema import (
 )
 from .state import StateStore, atomic_write_bytes, atomic_write_json
 from .tasks import (
+    resolve_caller_session_and_term as _resolve_caller_session_and_term,
     _card_id_for_session_or_term,
     _parse_iso_utc,
     _resolve_now_utc,
@@ -458,37 +459,6 @@ def find_active_roundtable_for_task_disclosure(
         "work_id": clean_wid,
         "status": rt.get("status"),
     }
-
-
-def _resolve_caller_session_and_term(
-    state: Mapping[str, Any],
-    env_map: Mapping[str, str],
-    caller_ident: CallerIdentity,
-) -> tuple[str | None, str | None]:
-    """Resolve verified caller terminal ID and bound session_key from Hub state/env (never card)."""
-    term_id = str(env_map.get("CLI_HUB_TERM_ID") or env_map.get("LORDOFAGENT_TERM_ID") or "").strip() or None
-    sess_key: str | None = None
-    if term_id:
-        terminals = state.get("terminals")
-        if isinstance(terminals, Mapping):
-            trec = terminals.get(term_id)
-            if isinstance(trec, Mapping):
-                sk = trec.get("session_key")
-                if isinstance(sk, str) and sk.strip():
-                    sess_key = sk.strip()
-    if sess_key is None and caller_ident.caller_task_id:
-        tasks = state.get("tasks")
-        if isinstance(tasks, Mapping):
-            trec = tasks.get(caller_ident.caller_task_id)
-            if isinstance(trec, Mapping):
-                sk = trec.get("session_key")
-                if isinstance(sk, str) and sk.strip():
-                    sess_key = sk.strip()
-    if sess_key is None and caller_ident.caller == "claude":
-        cc_sid = str(env_map.get("CLAUDE_CODE_SESSION_ID") or "").strip()
-        if cc_sid:
-            sess_key = f"claude:{cc_sid}"
-    return term_id, sess_key
 
 
 def _resolve_roundtable_caller(

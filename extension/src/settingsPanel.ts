@@ -41,6 +41,7 @@ import {
   UnpricedModelRecord,
   UsageSnapshotResult,
 } from "./types";
+import { normalizeUiStyle, persistUiStyle, readStoredUiStyle, UiStyle } from "./uiStyle";
 
 export const SETTINGS_PANEL_VIEW_TYPE = "lordOfAgent.settings";
 export const SETTINGS_PANEL_TITLE = "LordOfAgent 设置";
@@ -84,6 +85,7 @@ export const PRICING_PROVIDERS: readonly PolicyTargetCliKind[] = [
 ];
 
 export type NativeSettingKey =
+  | "uiStyle"
   | "terminalHost"
   | "terminalPrelude"
   | "flashTaskbar"
@@ -103,6 +105,7 @@ export interface NativeSettingInspected<T = unknown> {
 }
 
 export interface NativeSettingsSnapshot {
+  uiStyle?: NativeSettingInspected<string>;
   terminalHost: NativeSettingInspected<TerminalBackendKind>;
   terminalPrelude: NativeSettingInspected<string>;
   flashTaskbar: NativeSettingInspected<boolean>;
@@ -339,6 +342,7 @@ export interface SettingsPanelManagerOptions {
   configDir?: string;
   onConfigApplied?: () => Promise<void> | void;
   onAfterHooksAction?: () => Promise<void> | void;
+  onUiStyleChanged?: (style: UiStyle) => void;
   inspectNativeConfig?: () => NativeSettingsSnapshot;
   updateNativeSetting?: (key: NativeSettingKey, value: unknown) => Promise<void>;
   confirmDirtyClose?: (dirtyCount: number) => Promise<"save" | "discard" | "cancel">;
@@ -903,6 +907,13 @@ function defaultInspectNativeConfig(
     };
   };
 
+  const uiStyle = readKey<string>("uiStyle", "score");
+  uiStyle.globalValue ??= readStoredUiStyle();
+  if (uiStyle.defaultValue === "tiles") uiStyle.defaultValue = "score";
+  if (uiStyle.globalValue === "tiles") uiStyle.globalValue = "score";
+  if (uiStyle.workspaceValue === "tiles") uiStyle.workspaceValue = "score";
+  if (uiStyle.workspaceFolderValue === "tiles") uiStyle.workspaceFolderValue = "score";
+
   const coreHubInsp = cfg.inspect<string>("coreHubPath");
   const srcPathInsp = cfg.inspect<string>("sourcePath");
   const coreOverride =
@@ -916,6 +927,7 @@ function defaultInspectNativeConfig(
       : "";
 
   return {
+    uiStyle,
     terminalHost: readKey<TerminalBackendKind>("terminalHost", "vscode"),
     terminalPrelude: readKey<string>("terminalPrelude", ""),
     flashTaskbar: readKey<boolean>("flashTaskbar", true),
@@ -1034,6 +1046,7 @@ export class SettingsPanelManager
 
   private nativeInspected: NativeSettingsSnapshot;
   private savedNativeGlobal: Record<NativeSettingKey, unknown> = {
+    uiStyle: undefined,
     terminalHost: undefined,
     terminalPrelude: undefined,
     flashTaskbar: undefined,
@@ -1045,6 +1058,7 @@ export class SettingsPanelManager
     pythonPath: undefined,
   };
   private draftNativeGlobal: Record<NativeSettingKey, unknown> = {
+    uiStyle: undefined,
     terminalHost: undefined,
     terminalPrelude: undefined,
     flashTaskbar: undefined,
@@ -1466,6 +1480,7 @@ export class SettingsPanelManager
     this.nativeInspected = this.readNativeConfig();
     if (!preserveDraft) {
       const nativeKeys: NativeSettingKey[] = [
+        "uiStyle",
         "terminalHost",
         "terminalPrelude",
         "flashTaskbar",
@@ -1477,7 +1492,7 @@ export class SettingsPanelManager
         "pythonPath",
       ];
       for (const k of nativeKeys) {
-        const gVal = this.nativeInspected[k].globalValue;
+        const gVal = this.nativeInspected[k]?.globalValue;
         this.savedNativeGlobal[k] = gVal;
         this.draftNativeGlobal[k] = gVal;
       }
@@ -3407,6 +3422,27 @@ export class SettingsPanelManager
       case "setNativeSetting": {
         const key = String(rawMsg.key ?? "") as NativeSettingKey;
         if (key in this.draftNativeGlobal) {
+          if (key === "uiStyle") {
+            const migrated = normalizeUiStyle(rawMsg.value, "score");
+            if (migrated === "score" || migrated === "merged") {
+              this.draftNativeGlobal[key] = migrated;
+              this.bannerMessage = null;
+              try {
+                if (this.options?.updateNativeSetting) {
+                  await this.options.updateNativeSetting("uiStyle", migrated);
+                } else {
+                  await persistUiStyle(migrated);
+                }
+                this.savedNativeGlobal.uiStyle = migrated;
+                this.nativeInspected = this.readNativeConfig();
+                this.options?.onUiStyleChanged?.(migrated);
+              } catch {
+                // Keep draft if update fails.
+              }
+            }
+            this.pushState();
+            return;
+          }
           this.draftNativeGlobal[key] = rawMsg.value;
           this.bannerMessage = null;
           this.pushState();
@@ -4035,6 +4071,7 @@ main{margin-left:var(--rail);padding:27px var(--gap) 92px;min-width:0}
 .tabbar button:hover:not(:disabled){background:none;color:var(--fg)}
 .tabbar svg{width:16px;height:16px}
 .panel{border:1px solid var(--line);background:var(--sheet);border-radius:10px;overflow:hidden;min-width:0}
+.panel.panelOverflow{overflow:visible}
 table{border-spacing:0;table-layout:fixed;width:100%}
 th{text-align:left;font-weight:500}
 .matrix thead th{height:40px;background:color-mix(in srgb,var(--side) 82%,var(--sheet));color:var(--muted);font-size:12px}
@@ -4139,6 +4176,36 @@ dialog .buttons{justify-content:flex-end;margin-top:20px}
 .danger:hover:not(:disabled){background:var(--red)}
 .reviewLines{max-height:46vh;overflow:auto;margin-top:10px;line-height:1.8}
 .reviewCat{font-weight:600;margin-top:8px;font-size:12px}
+.styleDropdownWrap{position:relative;min-width:236px}
+.styleDropdownBtn{
+  width:100%;display:flex;align-items:center;gap:10px;justify-content:space-between;
+  padding:6px 10px;border:1px solid var(--line);border-radius:8px;background:var(--base);
+  text-align:left;min-height:48px;
+}
+.styleDropdownBtn:hover{background:var(--hover)}
+.styleDropdownBtn[aria-expanded="true"]{border-color:var(--mint);box-shadow:0 0 0 1px var(--mint)}
+.styleDropdownMain{display:flex;align-items:center;gap:10px;min-width:0}
+.styleDropdownMeta{display:flex;flex-direction:column;gap:1px;min-width:0}
+.styleDropdownName{font-size:13px;font-weight:600;color:var(--fg)}
+.styleDropdownDesc{font-size:11px;color:var(--muted);white-space:nowrap}
+.styleDropdownCaret{width:15px;height:15px;color:var(--muted);flex:none}
+.styleDropdownMenu{
+  position:absolute;right:0;top:calc(100% + 5px);min-width:292px;z-index:20;
+  border:1px solid var(--line);border-radius:10px;background:var(--sheet);
+  box-shadow:0 12px 32px var(--shadow);padding:5px;display:flex;flex-direction:column;gap:4px;
+}
+.styleOption{
+  width:100%;display:flex;align-items:center;gap:10px;justify-content:space-between;
+  padding:7px 9px;border-radius:7px;border:1px solid transparent;text-align:left;
+}
+.styleOption:hover{background:var(--hover)}
+.styleOption.is-selected{background:var(--tint);border-color:color-mix(in srgb,var(--mint) 55%,var(--line))}
+.styleOptionCheck{width:15px;height:15px;color:var(--mint);opacity:0;flex:none}
+.styleOption.is-selected .styleOptionCheck{opacity:1}
+.stylePreviewSvg{
+  width:56px;height:36px;border-radius:5px;border:1px solid var(--line);
+  background:var(--side);flex:none;stroke:none;display:block;
+}
 @media(min-width:1080px){
   :root{--rail:219px;--gap:46px}
   aside{padding:31px 18px 19px}main{padding-top:32px}
@@ -4733,6 +4800,46 @@ dialog .buttons{justify-content:flex-end;margin-top:20px}
       '</div></div>';
   }
 
+  function renderStylePreviewSvg(styleId){
+    if (styleId === "merged") {
+      return '<svg class="stylePreviewSvg" viewBox="0 0 56 36" width="56" height="36" aria-hidden="true">' +
+        '<rect x="3" y="3" width="23" height="9" rx="2" fill="var(--sheet)" stroke="var(--line)" stroke-width="0.9"/>' +
+        '<rect x="3" y="3" width="2.8" height="9" rx="1" fill="#df865e"/>' +
+        '<rect x="8" y="5.5" width="12" height="1.8" rx="0.9" fill="var(--fg)" opacity="0.72"/>' +
+        '<rect x="8" y="8.8" width="8" height="1.4" rx="0.7" fill="var(--muted)" opacity="0.65"/>' +
+        '<rect x="29" y="3" width="24" height="9" rx="2" fill="var(--sheet)" stroke="var(--line)" stroke-width="0.9"/>' +
+        '<rect x="29" y="3" width="2.8" height="9" rx="1" fill="#669ef0"/>' +
+        '<rect x="34" y="5.5" width="14" height="1.8" rx="0.9" fill="var(--fg)" opacity="0.72"/>' +
+        '<rect x="34" y="8.8" width="10" height="1.4" rx="0.7" fill="var(--muted)" opacity="0.65"/>' +
+        '<rect x="3" y="14.5" width="50" height="7" rx="2" fill="var(--sheet)" stroke="var(--line)" stroke-width="0.9"/>' +
+        '<rect x="3" y="14.5" width="2.8" height="7" rx="1" fill="var(--mint)"/>' +
+        '<rect x="8" y="17.2" width="26" height="1.8" rx="0.9" fill="var(--fg)" opacity="0.7"/>' +
+        '<line x1="3" y1="25" x2="53" y2="25" stroke="var(--line)" stroke-width="0.8"/>' +
+        '<rect x="5" y="27.5" width="18" height="2.4" rx="1.2" fill="#df865e" opacity="0.82"/>' +
+        '<rect x="11" y="31.3" width="28" height="2.4" rx="1.2" fill="#669ef0" opacity="0.82"/>' +
+        '<line x1="45" y1="25.5" x2="45" y2="34.5" stroke="var(--mint)" stroke-width="1" stroke-dasharray="1.5 1.5"/>' +
+      '</svg>';
+    }
+    return '<svg class="stylePreviewSvg" viewBox="0 0 56 36" width="56" height="36" aria-hidden="true">' +
+      '<rect x="3" y="6" width="12" height="2.2" rx="1" fill="var(--fg)" opacity="0.78"/>' +
+      '<rect x="3" y="11" width="9" height="1.8" rx="0.9" fill="var(--muted)" opacity="0.65"/>' +
+      '<rect x="5" y="19" width="10" height="2" rx="1" fill="var(--fg)" opacity="0.7"/>' +
+      '<rect x="5" y="25" width="8" height="1.8" rx="0.9" fill="var(--muted)" opacity="0.6"/>' +
+      '<line x1="18" y1="3" x2="18" y2="34" stroke="var(--line)" stroke-width="0.8"/>' +
+      '<line x1="18" y1="4.5" x2="53" y2="4.5" stroke="var(--line)" stroke-width="0.8"/>' +
+      '<path d="M19 15 L19 12.5 C23 12.5 24 8.5 28 8 C32 7.5 34 11.8 38 11.5 L44 10 L44 15 Z" fill="#df865e" opacity="0.34"/>' +
+      '<path d="M19 12.5 C23 12.5 24 8.5 28 8 C32 7.5 34 11.8 38 11.5 L44 10" fill="none" stroke="#df865e" stroke-width="1.3"/>' +
+      '<rect x="21" y="18.5" width="16" height="3.2" rx="1.4" fill="#669ef0" opacity="0.82"/>' +
+      '<rect x="26" y="24.5" width="18" height="3.2" rx="1.4" fill="var(--mint)" opacity="0.82"/>' +
+      '<rect x="20" y="30" width="14" height="2.4" rx="1.2" fill="var(--muted)" opacity="0.45"/>' +
+      '<line x1="44" y1="3" x2="44" y2="34" stroke="var(--mint)" stroke-width="1.1"/>' +
+      '<circle cx="44" cy="10" r="1.6" fill="#df865e"/>' +
+      '<circle cx="44" cy="26.1" r="1.6" fill="var(--mint)"/>' +
+      '<circle cx="50.5" cy="11.5" r="3.2" fill="none" stroke="var(--line)" stroke-width="1.1"/>' +
+      '<path d="M50.5 8.3 A3.2 3.2 0 0 1 53.6 12" fill="none" stroke="var(--mint)" stroke-width="1.3"/>' +
+    '</svg>';
+  }
+
   function renderTerminal(){
     const nat = state.nativeSettings;
     const dv = nat.draftValues;
@@ -4745,6 +4852,13 @@ dialog .buttons{justify-content:flex-end;margin-top:20px}
     const showIterm = isDarwin || curHost === "iterm2";
     const curPrelude = dv.terminalPrelude !== undefined ? dv.terminalPrelude : "";
     const savedPrelude = insp.terminalPrelude.globalValue ?? "";
+    const rawUiStyle = dv.uiStyle ?? insp.uiStyle?.defaultValue ?? "score";
+    const curUiStyle = rawUiStyle === "merged" ? "merged" : "score";
+    const styleSpecs = [
+      { id: "score", name: "总谱", desc: "共用时间轴、山形曲线、平级对话" },
+      { id: "merged", name: "紧凑", desc: "单列紧凑布局、时间线与状态树" }
+    ];
+    const activeStyleSpec = styleSpecs.find((s) => s.id === curUiStyle) || styleSpecs[0];
 
     const sourcePill = (k) => '<span class="pill">' + esc(src[k] || '内置默认') + '</span>' +
       (sh[k] ? ' <span class="pill note">工作区覆盖: ' + esc(sh[k]) + '</span>' : '') +
@@ -4752,6 +4866,27 @@ dialog .buttons{justify-content:flex-end;margin-top:20px}
 
     let html = '<div class="headline"><h1>终端与提醒</h1></div>' +
       '<p>直接读写 VS Code 用户设置（lordOfAgent.*），不双写 profile.json。已有终端保持原宿主。</p>';
+
+    html += '<section class="panel group panelOverflow"><h2>界面风格</h2>' +
+      '<div class="setting"><div><h3>监视窗与侧栏风格 (uiStyle) ' + sourcePill("uiStyle") +
+      ((dv.uiStyle === "classic" || (!dv.uiStyle && insp.uiStyle && insp.uiStyle.globalValue === "classic")) ? ' <span class="pill note">settings.json: fallback</span>' : '') +
+      '</h3><p>立即应用于所有已打开的监视窗与侧栏，不重载窗口，保留折叠、草稿与滚动位置。</p></div>' +
+      '<div class="styleDropdownWrap">' +
+      '<button type="button" class="styleDropdownBtn" id="uiStyleDropdownBtn" data-native="uiStyle" data-value="' + esc(curUiStyle) + '" aria-label="界面风格" aria-haspopup="listbox" aria-expanded="false" aria-controls="uiStyleDropdownMenu">' +
+      '<span class="styleDropdownMain">' + renderStylePreviewSvg(activeStyleSpec.id) +
+      '<span class="styleDropdownMeta"><span class="styleDropdownName">' + esc(activeStyleSpec.name) + '</span><span class="styleDropdownDesc">' + esc(activeStyleSpec.desc) + '</span></span></span>' +
+      '<svg class="styleDropdownCaret" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>' +
+      '</button>' +
+      '<div class="styleDropdownMenu" id="uiStyleDropdownMenu" role="listbox" aria-label="界面风格" hidden>' +
+      styleSpecs.map((spec) => {
+        const selected = spec.id === curUiStyle;
+        return '<button type="button" role="option" class="styleOption' + (selected ? ' is-selected' : '') + '" data-style-option="' + esc(spec.id) + '" aria-selected="' + (selected ? 'true' : 'false') + '">' +
+          '<span class="styleDropdownMain">' + renderStylePreviewSvg(spec.id) +
+          '<span class="styleDropdownMeta"><span class="styleDropdownName">' + esc(spec.name) + '</span><span class="styleDropdownDesc">' + esc(spec.desc) + '</span></span></span>' +
+          '<svg class="styleOptionCheck" viewBox="0 0 24 24" aria-hidden="true"><path d="m4 12 5 5L20 6"/></svg>' +
+          '</button>';
+      }).join('') +
+      '</div></div></div></section>';
 
     html += '<section class="panel group"><h2>终端宿主与启动片段</h2>' +
       '<div class="setting"><div><h3>终端宿主</h3><p>公开版仅创建 VS Code 集成终端；历史外部终端记录仍正常展示直至自然结束。</p></div><span class="pill">VS Code 集成终端</span></div>' +
@@ -5015,9 +5150,41 @@ dialog .buttons{justify-content:flex-end;margin-top:20px}
     }
   }
 
+  function closeStyleDropdown(returnFocus){
+    const btn = $("uiStyleDropdownBtn");
+    const menu = $("uiStyleDropdownMenu");
+    if (!btn || !menu) return;
+    if (!menu.hidden) {
+      menu.hidden = true;
+      btn.setAttribute("aria-expanded", "false");
+      if (returnFocus) btn.focus();
+    }
+  }
+
   document.addEventListener("click", (e) => {
     const btn = e.target.closest("button");
+    if (!e.target.closest(".styleDropdownWrap")) {
+      closeStyleDropdown(false);
+    }
     if (!btn || btn.disabled) return;
+    if (btn.id === "uiStyleDropdownBtn") {
+      const menu = $("uiStyleDropdownMenu");
+      if (!menu) return;
+      const opening = menu.hidden;
+      menu.hidden = !opening;
+      btn.setAttribute("aria-expanded", opening ? "true" : "false");
+      if (opening) {
+        const selOpt = menu.querySelector('.styleOption.is-selected') || menu.querySelector('.styleOption');
+        if (selOpt) selOpt.focus();
+      }
+      return;
+    }
+    if (btn.dataset && btn.dataset.styleOption) {
+      const picked = btn.dataset.styleOption === "merged" ? "merged" : "score";
+      closeStyleDropdown(true);
+      post({ type:"setNativeSetting", key:"uiStyle", value: picked });
+      return;
+    }
     const { goSec, act, cellCaller, cellTarget, simEntry, risk, jumpPolicyEntry, delRoster, clearPrice, overrideSeed, rmNative, adoptCli, cmd } = btn.dataset;
 
     if (goSec) { post({ type:"setSection", section: goSec }); window.scrollTo(0, 0); return; }
@@ -5306,6 +5473,43 @@ dialog .buttons{justify-content:flex-end;margin-top:20px}
   document.addEventListener("keydown", (e) => {
     const active = document.activeElement;
     if (!active || !active.dataset) return;
+    if (active.id === "uiStyleDropdownBtn") {
+      if (e.key === "ArrowDown" || e.key === "ArrowUp" || e.key === "Enter" || e.key === " ") {
+        const menu = $("uiStyleDropdownMenu");
+        if (menu && menu.hidden) {
+          e.preventDefault();
+          menu.hidden = false;
+          active.setAttribute("aria-expanded", "true");
+          const opts = Array.from(menu.querySelectorAll(".styleOption"));
+          const target = e.key === "ArrowUp" ? opts[opts.length - 1] : (menu.querySelector(".styleOption.is-selected") || opts[0]);
+          if (target) target.focus();
+          return;
+        }
+      } else if (e.key === "Escape") {
+        closeStyleDropdown(false);
+        return;
+      }
+    }
+    if (active.dataset.styleOption) {
+      const menu = $("uiStyleDropdownMenu");
+      const opts = menu ? Array.from(menu.querySelectorAll(".styleOption")) : [];
+      const idx = opts.indexOf(active);
+      if (e.key === "ArrowDown") {
+        e.preventDefault();
+        if (opts.length) opts[(idx + 1) % opts.length].focus();
+        return;
+      }
+      if (e.key === "ArrowUp") {
+        e.preventDefault();
+        if (opts.length) opts[(idx - 1 + opts.length) % opts.length].focus();
+        return;
+      }
+      if (e.key === "Escape") {
+        e.preventDefault();
+        closeStyleDropdown(true);
+        return;
+      }
+    }
     if (active.dataset.cellCaller && active.dataset.cellTarget) {
       const ci = CALLERS.indexOf(active.dataset.cellCaller);
       const ti = TARGETS.indexOf(active.dataset.cellTarget);
