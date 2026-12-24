@@ -2070,7 +2070,8 @@ export type CleanupCategory =
   | "skills"
   | "runtime"
   | "data"
-  | "roundtables";
+  | "roundtables"
+  | "config";
 
 export interface CleanupInventorySuccessResult {
   ok: true;

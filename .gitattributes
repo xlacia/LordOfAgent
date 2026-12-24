@@ -1,0 +1,4 @@
+# One line ending everywhere, so a build from any clone gives the same files.
+* text=auto eol=lf
+*.png binary
+*.vsix binary

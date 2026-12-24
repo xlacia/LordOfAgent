@@ -146,6 +146,12 @@ export interface ScoreRoundtableRound {
   why: Record<string, Record<string, string>>;
 }
 
+/** Usage of one CLI inside a round table: bucket length in seconds and `[unixSec, weightedTokens]` pairs. */
+export interface ScoreRoundtableCurve {
+  step: number;
+  b: Array<[number, number]>;
+}
+
 export interface ScoreRoundtable {
   id: string;
   title: string;
@@ -175,6 +181,7 @@ export interface ScoreRoundtable {
   }>;
   pts: ScoreRoundtablePoint[];
   rounds: ScoreRoundtableRound[];
+  cv?: Record<string, ScoreRoundtableCurve>;
   issues?: Array<Record<string, unknown>>;
   propositions?: Array<Record<string, unknown>>;
   evidence?: Array<Record<string, unknown>>;
@@ -337,7 +344,7 @@ function numOrNull(val: unknown): number | null {
 /**
  * Normalize usage buckets into 15-minute aligned tuples `[unixSec, weightedTokens]`.
  * Prefers `buckets_15m` when present; aggregates `buckets_5m` or `buckets_1m` into
- * 900s buckets when `buckets_15m` is absent so curves match `build_data.py`.
+ * 900s buckets when `buckets_15m` is absent.
  */
 export function normalizeBucketsTo15m(
   rec: Record<string, unknown> | null | undefined,
@@ -390,6 +397,60 @@ function mergeBuckets15m(
   }
   const sorted = Array.from(sum.entries()).sort((x, y) => x[0] - y[0]);
   return sorted.length > maxBuckets ? sorted.slice(-maxBuckets) : sorted;
+}
+
+/** Usage tiers kept by the snapshot: bucket seconds, field, and how far back the tier reaches. */
+const USAGE_TIERS: ReadonlyArray<[number, string, number]> = [
+  [60, "buckets_1m", 3600],
+  [300, "buckets_5m", 6 * 3600],
+  [900, "buckets_15m", 24 * 3600],
+];
+
+/**
+ * Usage per CLI over the life of a round table, in the finest tier that still reaches back to its start.
+ * Every curve shares one bucket length so that the overlaid curves line up.
+ */
+export function buildRoundtableCurves(
+  sources: ReadonlyArray<[string, Record<string, unknown> | null | undefined]>,
+  stSec: number,
+  enSec: number,
+  capturedSec: number
+): Record<string, ScoreRoundtableCurve> {
+  let tier = USAGE_TIERS.findIndex(([, , reach]) => stSec >= capturedSec - reach);
+  if (tier < 0) {
+    tier = USAGE_TIERS.length - 1;
+  }
+  const step = USAGE_TIERS[tier][0];
+  const sums = new Map<string, Map<number, number>>();
+  for (const [cli, rec] of sources) {
+    let rows: unknown[] = [];
+    // A record may lack the wanted tier; a finer one can be summed into it.
+    for (let i = tier; i >= 0 && rows.length === 0; i--) {
+      const field = rec?.[USAGE_TIERS[i][1]];
+      rows = Array.isArray(field) ? field : [];
+    }
+    for (const row of rows) {
+      const ts = Array.isArray(row) ? Number(row[0]) : NaN;
+      const wt = Array.isArray(row) ? Number(row[1]) : NaN;
+      const slot = Math.floor(ts / step) * step;
+      if (!(wt > 0) || !(slot + step > stSec) || !(slot < enSec)) {
+        continue;
+      }
+      const bySlot = sums.get(cli) ?? new Map<number, number>();
+      bySlot.set(slot, (bySlot.get(slot) ?? 0) + wt);
+      sums.set(cli, bySlot);
+    }
+  }
+  const out: Record<string, ScoreRoundtableCurve> = {};
+  for (const [cli, bySlot] of sums) {
+    out[cli] = {
+      step,
+      b: Array.from(bySlot.entries())
+        .sort((a, b) => a[0] - b[0])
+        .map(([k, v]): [number, number] => [k, Math.round(v)]),
+    };
+  }
+  return out;
 }
 
 function isNativeSubagentSession(sess: SessionRecord): boolean {
@@ -647,7 +708,7 @@ export function buildScoreModel(opts: BuildScoreModelOptions): ScoreModel {
     };
   });
 
-  // Pre-aggregate hosted task 15m buckets per session_key (matching build_data.py).
+  // Pre-aggregate hosted task 15m buckets per session_key.
   const snapTasks = ((usageSnap?.tasks ?? {}) as unknown) as Record<
     string,
     Record<string, unknown>
@@ -981,7 +1042,7 @@ export function buildScoreModel(opts: BuildScoreModelOptions): ScoreModel {
       effWorks.roundToWorkId.get(t.task_id) ||
       t.task_id;
     const workEntry = effWorks.worksById.get(wid);
-    const userOwned = isTaskUserOwned(state, t);
+    const userOwned = isTaskUserOwned(state, t, effWorks);
     const ownerRef = workEntry?.ownerRef ?? null;
     const ownerSession =
       t.parent_session_key ??
@@ -1188,6 +1249,37 @@ export function buildScoreModel(opts: BuildScoreModelOptions): ScoreModel {
         nowSec
       : null;
 
+    const curveSources: Array<[string, Record<string, unknown> | null | undefined]> = [];
+    const hostSessionKey = rawRt?.host?.owner_session_key;
+    if (hostSessionKey) {
+      curveSources.push([
+        whoCli[hostPid],
+        usageSnap?.main_sessions?.[hostSessionKey] as Record<string, unknown> | undefined,
+      ]);
+    }
+    const curveTaskIds = new Set<string>();
+    for (const rnd of rawRt?.rounds ?? []) {
+      for (const [pid, attList] of Object.entries(rnd.attempts ?? {})) {
+        for (const att of Array.isArray(attList) ? attList : []) {
+          const taskId = att?.task_id;
+          if (!taskId || curveTaskIds.has(taskId)) {
+            continue;
+          }
+          curveTaskIds.add(taskId);
+          curveSources.push([
+            whoCli[pid] ?? normalizeScoreCli(pid),
+            usageSnap?.tasks?.[taskId] as Record<string, unknown> | undefined,
+          ]);
+        }
+      }
+    }
+    const cv = buildRoundtableCurves(
+      curveSources,
+      rtSt,
+      rtEn ?? nowSec,
+      parseIsoSec(usageSnap?.captured_at) ?? nowSec
+    );
+
     return {
       id: rtVm.roundtableId,
       title: rtVm.title,
@@ -1217,6 +1309,7 @@ export function buildScoreModel(opts: BuildScoreModelOptions): ScoreModel {
       })),
       pts,
       rounds,
+      ...(Object.keys(cv).length > 0 ? { cv } : {}),
       issues: rtVm.issues as unknown as Array<Record<string, unknown>>,
       propositions: rtVm.propositions as unknown as Array<Record<string, unknown>>,
       evidence: rtVm.evidence as unknown as Array<Record<string, unknown>>,

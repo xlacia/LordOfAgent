@@ -1748,7 +1748,7 @@ export class SettingsPanelManager
     const action = this.activeAction;
     const cfgDir = this.getEffectiveConfigDir();
 
-    // Audit §16 & §20.2: Evaluate standard matrix/exception cells locally -> ZERO Python processes on cell navigation!
+    // Evaluate standard matrix/exception cells locally so cell navigation spawns no Python process.
     const localSaved = this.evaluatePolicyCellLocally(
       this.savedPolicy,
       caller,
@@ -3567,7 +3567,7 @@ export class SettingsPanelManager
         );
         this.hooksSelectedClis = valid;
         this.hooksSelectedClisUserSet = true;
-        // R5: changing selected CLIs invalidates the previous preview hash.
+        // Changing selected CLIs invalidates the previous preview hash.
         this.hooksPlanPreview = null;
         this.bannerMessage = null;
         this.pushState();
@@ -4685,7 +4685,7 @@ dialog .buttons{justify-content:flex-end;margin-top:20px}
       }).join('') +
       '</section>';
 
-    // R7: Effective resolved account / home / executable per CLI
+    // Effective resolved account / home / executable per CLI
     const accts = state.accounts || (state.doctor && state.doctor.accounts) || null;
     if (accts) {
       html += '<section class="panel group"><h2>当前生效的 CLI 账户与主目录（只读）</h2>' +
@@ -4932,7 +4932,7 @@ dialog .buttons{justify-content:flex-end;margin-top:20px}
       '<div class="flex"><button class="outline" id="reopenChecklistBtn">重新打开首次使用检查清单</button><button class="outline" id="refreshDiagBtn">刷新诊断</button></div></div>' +
       '<p>只读健康检查、Hooks 归属管理、隐私与保留策略、Claude 状态行安装以及完整清理工具。</p>';
 
-    // Doctor summary (R6: show even when !doc.ok, including Python >= 3.11 & per-area readiness)
+    // Doctor summary (shown even when !doc.ok, including Python >= 3.11 & per-area readiness)
     html += '<section class="panel group"><h2>环境与配置健康摘要</h2>';
     if (doc) {
       const pyDep = doc.dependencies?.python;
@@ -4981,7 +4981,7 @@ dialog .buttons{justify-content:flex-end;margin-top:20px}
     }
     html += '</section>';
 
-    // Hooks section with R5 CLI selection + preview-required hash-bound Apply + W0.3 Adopt
+    // Hooks section with CLI selection, preview-required hash-bound Apply, and Adopt
     const targets = hDoc && hDoc.ok ? (hDoc.targets || []) : [];
     const anyAdoptable = Boolean(hDoc && hDoc.ok && (hDoc.adoptable || targets.some(t => t.status === "installed_unadopted")));
     const canApplyHooks = Boolean(
@@ -5044,7 +5044,7 @@ dialog .buttons{justify-content:flex-end;margin-top:20px}
       (state.statuslinePreview ? '<div class="diffBox">' + esc(state.statuslinePreview.diff_text || state.statuslinePreview.message || JSON.stringify(state.statuslinePreview, null, 2)) + '</div>' : '') +
       '</section>';
 
-    // R8: Capture scope, privacy opt-ins, task log retention & cleanup
+    // Capture scope, privacy opt-ins, task log retention & cleanup
     const retentionDays = Number(retCfg.taskLogDays ?? 30);
     html += '<section class="panel group"><h2>记录范围、隐私与日志保留</h2>' +
       '<div class="setting"><div><h3>捕获范围 (capture.scope)</h3><p>managed 仅覆盖 Hub 启动或导入的会话；all 会扫描本机外部会话记录（缩小范围不会删除既有历史）。</p></div>' +
@@ -5068,12 +5068,12 @@ dialog .buttons{justify-content:flex-end;margin-top:20px}
       '<span class="pill">' + [capCfg.storePromptBodies ? 'body:开' : 'body:关', capCfg.storeToolOutput ? 'tool:开' : 'tool:关', capCfg.telemetry ? 'tel:开' : 'tel:关'].join(' · ') + '</span></div>' +
       '</section>';
 
-    // R9 + P1-C + F8: Complete integration cleanup + separate roundtable purge + copyable PowerShell command
+    // Integration cleanup, separate roundtable purge, and copyable PowerShell command
     html += '<section class="panel group"><div class="spread"><h2>卸载与清理所有集成</h2><div class="flex"><button class="outline" id="cleanupRoundtablesBtn">清理 Roundtable 存档…</button><button class="outline" id="cleanupIntegrationsBtn">清理所有集成…</button></div></div>' +
-      '<p>盘点并按逐文件归属校验清理当前及历史 CLI Home 下的 Hooks、statusLine、技能模板、运行时版本与自有数据（常规数据清理不包含 <code>state/roundtables/</code> 与 <code>tasks/</code>；Roundtable 议程存档需单独预览确认清理）。</p>' +
+      '<p>盘点并按逐文件归属校验清理当前及历史 CLI Home 下的 Hooks、statusLine、技能模板、运行时版本与自有状态数据（常规数据清理保留个人设置、<code>state/roundtables/</code> 与 <code>tasks/</code>；个人设置与 Roundtable 议程存档均需单独勾选确认清理）。</p>' +
       '<div class="setting"><div><h3>卸载后独立清理命令 (PowerShell)</h3><p><code>' + esc(state.standaloneCleanupCommand || '') + '</code></p></div><button class="outline" id="copyStandaloneCleanupBtn">复制命令</button></div></section>';
 
-    // W5 Dev hotUpdate accepted build read-only status + W7 About
+    // Development hot-update accepted build read-only status & About
     html += '<section class="panel group"><h2>开发验收状态与关于</h2>' +
       '<div class="setting"><div><h3>开发热更新验收状态 (W5 只读检查)</h3><p>' + esc(abd.message) + (abd.sourcePath ? ' · <code>' + esc(abd.sourcePath) + '</code>' : '') + '</p>' +
       (state.nativeSettings.inspected.coreHubPathOverride ? '<p class="note">coreHubPath 覆盖生效：<code>' + esc(state.nativeSettings.inspected.coreHubPathOverride) + '</code></p>' : '') +
@@ -5460,7 +5460,7 @@ dialog .buttons{justify-content:flex-end;margin-top:20px}
   document.addEventListener("input", (e) => {
     const el = e.target;
     if (el.dataset?.action === "rosterSearch") {
-      // Audit §16: Filter roster rows locally in DOM to preserve input focus & IME composition.
+      // Filter roster rows locally in DOM to preserve input focus & IME composition.
       const q = String(el.value || "").trim().toLowerCase();
       state.rosterSearch = el.value;
       document.querySelectorAll('.targetRow[data-roster-filter]').forEach((row) => {

@@ -1,6 +1,5 @@
 /* LordOfAgent — "总谱" (score) Renderer (UMD)
- * Ports .work/ui_concepts/score_final/app.js into a clean, readable, dual-mode
- * renderer supporting both frozen replay models and live ScoreModel payloads.
+ * One renderer for the sidebar and the monitor, supporting both frozen replay models and live ScoreModel payloads.
  */
 (function (root, factory) {
   if (typeof module === "object" && module.exports) {
@@ -324,7 +323,7 @@
       } else {
         var groupBySess =
           t.role === "commander" ||
-          /Follow-up|round 2|0\.9\.4 UI/.test(t.title || "") ||
+          /Follow-up|round 2/i.test(t.title || "") ||
           (t.sess && followUpSessSet.has(t.sess));
         key = (t.role === "commander" ? "C" : "W") + (groupBySess ? t.sess : t.id);
       }
@@ -1433,53 +1432,54 @@
     );
   }
 
-  function braidPath(r, xFn, y, h, T) {
-    var rounds = Array.isArray(r.rounds) ? r.rounds : [];
-    var whoSet = {};
-    rounds.forEach(function (n) {
-      Object.keys(n.at || {}).forEach(function (k) { whoSet[k] = true; });
-    });
-    var who = Object.keys(whoSet);
-    var off = { claude: -1, codex: who.length < 3 ? 1 : 0, agy: 1 };
-    var end = rtEndSec(r, T);
-    var ns = rounds.filter(function (n) { return n.st != null && n.st <= T; });
+  /* Usage of every participant over the same time axis, laid over each other. Each curve is scaled to its own
+     peak: the point is who worked when, and token rates of different CLIs are not comparable. */
+  function renderRtCurves(r, xFn, y, h, T, big) {
+    var cv = r.cv || {};
     var out = "";
-
-    who.forEach(function (k) {
-      var d = "M" + xFn(r.st) + " " + y;
-      var dots = "";
-      ns.forEach(function (n, i) {
-        var nextStart = rounds[i + 1] && rounds[i + 1].st != null ? rounds[i + 1].st : end;
-        var nx = Math.min(T, nextStart);
-        var a = xFn(n.st);
-        var b = xFn(nx);
-        var yy = y + (off[k] || 0) * (h / 2);
-        var c = (b - a) * 0.28;
-        d +=
-          "L" + a + " " + y +
-          "C" + (a + c / 2) + " " + y + " " + (a + c / 2) + " " + yy + " " + (a + c) + " " + yy +
-          "H" + (b - c) +
-          "C" + (b - c / 2) + " " + yy + " " + (b - c / 2) + " " + y + " " + b + " " + y;
-        var t = n.at ? n.at[k] : null;
-        if (t && t <= T && b - a > 14) {
-          var px = Math.min(b - c, Math.max(a + c, xFn(t)));
-          dots += '<circle cx="' + px + '" cy="' + yy + '" r="' + (h > 30 ? 5 : 2.6) + '" fill="var(--' + k + ')"/>';
-        }
+    ["claude", "codex", "agy"].forEach(function (k) {
+      var c = cv[k];
+      if (!c || !Array.isArray(c.b) || !c.b.length) return;
+      var end = Math.min(T, rtEndSec(r, T));
+      var raw = c.step || BUCKET_SEC;
+      // Buckets narrower than a few pixels only read as noise, so sum neighbours first.
+      var step = raw * Math.max(1, Math.ceil(6 / Math.max(0.01, xFn(r.st + raw) - xFn(r.st))));
+      var map = new Map();
+      c.b.forEach(function (v) {
+        var slot = Math.floor(v[0] / step) * step;
+        map.set(slot, (map.get(slot) || 0) + v[1]);
       });
-      out += '<path d="' + d + '" fill="none" stroke="var(--' + k + ')" stroke-width="' + (h > 30 ? 2.4 : 1.7) + '"/>' + dots;
-    });
-
-    ns.forEach(function (n, i) {
-      var nextStart = rounds[i + 1] && rounds[i + 1].st != null ? rounds[i + 1].st : end;
-      var e = nextStart;
-      if (e <= T) {
-        out += '<circle cx="' + xFn(e) + '" cy="' + y + '" r="' + (h > 30 ? 6 : 3) + '" fill="var(--panel)" stroke="var(--ink)" stroke-width="1.5"/>';
+      var peak = Math.max.apply(null, [1].concat(Array.from(map.values())));
+      var pts = [[xFn(r.st), y + h]];
+      for (var t = Math.floor(r.st / step) * step; t < end; t += step) {
+        var v = map.get(t) || 0;
+        var mid = Math.min(end, Math.max(r.st, t + step / 2));
+        pts.push([xFn(mid), y + h - (v ? Math.max(0.06, Math.sqrt(v / peak)) : 0) * h]);
       }
+      pts.push([xFn(end), rtLive(r, T) ? pts[pts.length - 1][1] : y + h]);
+      var d = "M" + pts[0][0].toFixed(1) + " " + pts[0][1].toFixed(1);
+      for (var i = 1; i < pts.length; i++) {
+        var a = pts[i - 1];
+        var b = pts[i];
+        var mx = ((a[0] + b[0]) / 2).toFixed(1);
+        d += "C" + mx + " " + a[1].toFixed(1) + " " + mx + " " + b[1].toFixed(1) + " " + b[0].toFixed(1) + " " + b[1].toFixed(1);
+      }
+      out +=
+        '<path d="' + d + "V" + (y + h) + "H" + pts[0][0].toFixed(1) + 'Z" fill="var(--' + k + ')" fill-opacity=".16"/>' +
+        '<path d="' + d + '" fill="none" stroke="var(--' + k + ')" stroke-width="' + (big ? 1.8 : 1.4) + '" stroke-linejoin="round"/>';
+    });
+    var x0 = xFn(r.st);
+    var x1 = Math.max(x0 + 3, xFn(Math.min(T, rtEndSec(r, T))));
+    out += '<path d="M' + x0 + " " + (y + h) + "H" + x1 + '" stroke="var(--line)" stroke-width="1"/>';
+    (Array.isArray(r.rounds) ? r.rounds : []).forEach(function (n) {
+      if (n.st == null || n.st > T || (!big && x1 - x0 < 60)) return;
+      out += '<path d="M' + xFn(n.st) + " " + (big ? y : y + h) + "v" + (big ? h : 5) + '" stroke="var(--dim)" stroke-width="1"' +
+        (big ? ' stroke-dasharray="2 3"' : "") + "/>";
     });
     return out;
   }
 
-  function renderBraidBig(r, sel, nowSec) {
+  function renderRtTimeline(r, sel, nowSec) {
     var w = 470;
     var end = rtEndSec(r, nowSec);
     var span = Math.max(1, end - r.st);
@@ -1499,7 +1499,7 @@
 
     return (
       '<div class="braid"><svg viewBox="0 0 ' + w + ' 62">' +
-      braidPath(r, xFn, 31, 44, T) +
+      renderRtCurves(r, xFn, 6, 50, T, true) +
       '</svg><div class="rds">' + buttons + "</div></div>"
     );
   }
@@ -1776,7 +1776,7 @@
 
     var h = "";
     if (!isLive || activeTab === "discussion") {
-      h += renderBraidBig(effectiveR, sel, T);
+      h += renderRtTimeline(effectiveR, sel, T);
       if (n) {
         var order = ["claude", "codex", "agy"];
         var sortedWho = q.who.slice().sort(function (x, y) { return order.indexOf(x) - order.indexOf(y); });
@@ -2694,7 +2694,7 @@
             s +=
               '<g class="part" data-part="' + escapeHtml(R.id) + '" data-act="rt" data-id="' + escapeHtml(R.id) + '" data-item="rt:' + escapeHtml(R.id) + '">' +
               '<rect x="' + rxFn(R.st) + '" y="' + r.y + '" width="' + Math.max(12, rxFn(rEnd) - rxFn(R.st)) + '" height="' + r.h + '" fill="transparent"/>' +
-              braidPath(R, rxFn, r.y + (r.lv ? 44 : 26), r.lv ? 46 : 24, Math.min(T, rEnd)) +
+              renderRtCurves(R, rxFn, r.y + (r.lv ? 16 : 10), r.lv ? 56 : 30, T, false) +
               (r.lv
                 ? rq.n
                   ? '<text class="rate" x="' + (geo.XN + 8) + '" y="' + (r.y + 48) + '" style="fill:var(--ink)">R' + rq.n.n + "</text>"

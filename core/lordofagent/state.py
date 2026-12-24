@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import stat
+import sys
 import threading
 import time
 from typing import Any, Callable, TypeVar
@@ -38,6 +39,97 @@ STAGED_ACTIVE_FILENAME = "staged_active.json"
 _THREAD_LOCKS_GUARD = threading.Lock()
 _THREAD_LOCKS: dict[str, threading.RLock] = {}
 _VERSION_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_CANONICAL_STATE_KEYS: tuple[str, ...] = (
+    "schema_version",
+    "paused",
+    "updated_at",
+    "terminals",
+    "sessions",
+    "tasks",
+    "works",
+    "roundtables",
+    "writer_reservations",
+    "batches",
+    "pending_receipts",
+    "ledger",
+    "last_source_by_target",
+    "history",
+    "owner_events",
+    "cards",
+    "unread_task_ids",
+    "flash_events",
+)
+# Detect JSON escapes that Python's json.dumps(..., ensure_ascii=False) never emits
+# (escaped slash \/ or \uXXXX for codepoints >= 0x20 / uppercase hex).
+_NON_CANONICAL_ESCAPE_RE = re.compile(
+    r"(?<!\\)(?:\\\\)*\\(?:/|u(?!00[01][0-9a-f]))"
+)
+_COMPACT_PREFIX = f'{{"schema_version":{SCHEMA_VERSION},"paused":'
+
+
+def _is_test_mode_active() -> bool:
+    for key in ("LORDOFAGENT_TEST_MODE", "LOA_TEST_HARNESS"):
+        if os.environ.get(key, "").strip().lower() in ("1", "true", "yes", "on"):
+            return True
+    if os.environ.get("PYTEST_CURRENT_TEST", "").strip():
+        return True
+    return "unittest" in sys.modules
+
+
+def _extract_canonical_raw_body(
+    raw: str,
+    parsed: Any,
+    validated: dict[str, Any],
+    orig_schema: int | None,
+) -> str | None:
+    """Return raw JSON body without trailing newline iff it is guaranteed canonical compact JSON."""
+    if orig_schema != SCHEMA_VERSION or not isinstance(parsed, dict):
+        return None
+    n = len(raw)
+    if n < 3 or raw[n - 1] != "\n" or raw[n - 2] != "}":
+        return None
+    if not raw.startswith(_COMPACT_PREFIX):
+        return None
+    if tuple(parsed.keys()) != _CANONICAL_STATE_KEYS:
+        return None
+    if not isinstance(parsed.get("updated_at"), str):
+        return None
+    raw_unread = parsed.get("unread_task_ids")
+    if not isinstance(raw_unread, list) or len(raw_unread) != len(
+        validated["unread_task_ids"]
+    ):
+        return None
+    if raw.find("\n") != n - 1:
+        return None
+    if (r"\u" in raw or r"\/" in raw) and _NON_CANONICAL_ESCAPE_RE.search(raw):
+        return None
+    return raw[:-1]
+
+
+def _splice_updated_at_into_compact_json(
+    after_json: str,
+    *,
+    paused: bool,
+    old_updated_at: Any,
+    new_updated_at: str,
+) -> str | None:
+    """Replace only the top-level updated_at string inside an already-serialized compact state JSON."""
+    if not isinstance(old_updated_at, str):
+        return None
+    paused_tok = "true" if paused else "false"
+    old_u_json = json.dumps(old_updated_at, ensure_ascii=False)
+    old_prefix = (
+        f'{{"schema_version":{SCHEMA_VERSION},"paused":{paused_tok},'
+        f'"updated_at":{old_u_json},'
+    )
+    if not after_json.startswith(old_prefix):
+        return None
+    new_u_json = json.dumps(new_updated_at, ensure_ascii=False)
+    new_prefix = (
+        f'{{"schema_version":{SCHEMA_VERSION},"paused":{paused_tok},'
+        f'"updated_at":{new_u_json},'
+    )
+    return new_prefix + after_json[len(old_prefix) :]
 
 # Test-only performance instrumentation counters (Audit §20.4). Zero overhead when disabled.
 _PERF_LOCK = threading.Lock()
@@ -97,6 +189,10 @@ class CorruptStateError(StateError):
 
 class StateLockTimeoutError(StateError, TimeoutError):
     """Raised when acquiring state.lock exceeds the configured timeout."""
+
+
+class ExplicitMutationMismatchError(StateError, AssertionError):
+    """Raised in test runs when mutate_explicit() reports a changed flag that disagrees with the actual state diff."""
 
 
 def _get_thread_lock(lock_path: Path) -> threading.RLock:
@@ -606,7 +702,7 @@ class StateLock:
                     raise StateLockTimeoutError(
                         f"Timed out after {self.timeout:.2f}s waiting for {self.lock_path}"
                     ) from exc
-                delay = min(0.05, 0.005 * (1.4 ** min(attempt, 8)))
+                delay = min(0.015, 0.002 * (1.4 ** min(attempt, 6)))
                 attempt += 1
                 time.sleep(min(delay, max(0.001, deadline - now)))
 
@@ -775,14 +871,18 @@ class StateStore:
     def staged_active_path(self) -> Path:
         return self.state_dir / STAGED_ACTIVE_FILENAME
 
-    def _read_with_orig_schema_unlocked(self) -> tuple[dict[str, Any], int | None]:
-        if not self.state_path.exists():
-            return default_state(), None
-        raw_bytes = b""
+    def _read_for_mutation_unlocked(
+        self,
+        *,
+        need_raw_canonical: bool = False,
+    ) -> tuple[dict[str, Any], int | None, bool, str | None]:
+        raw_bytes: bytes | None = None
         for attempt in range(8):
             try:
                 raw_bytes = self.state_path.read_bytes()
                 break
+            except FileNotFoundError:
+                return default_state(), None, False, None
             except OSError as exc:
                 if _is_retryable_win_replace(exc) and attempt < 7:
                     time.sleep(min(0.025, 0.005 * (2 ** min(attempt, 3))))
@@ -790,6 +890,7 @@ class StateStore:
                 raise CorruptStateError(
                     f"Failed to parse state file {self.state_path}: {exc}"
                 ) from exc
+        assert raw_bytes is not None
         if _PERF_ENABLED:
             record_perf_counter("state_reads", 1)
             record_perf_counter("state_read_bytes", len(raw_bytes))
@@ -805,7 +906,19 @@ class StateStore:
             if isinstance(parsed, dict) and type(parsed.get("schema_version")) is int
             else None
         )
-        return validate_state(parsed, copy_data=False), orig_schema
+        validated = validate_state(parsed, copy_data=False)
+        raw_canonical = (
+            _extract_canonical_raw_body(raw, parsed, validated, orig_schema)
+            if need_raw_canonical
+            else None
+        )
+        return validated, orig_schema, True, raw_canonical
+
+    def _read_with_orig_schema_unlocked(self) -> tuple[dict[str, Any], int | None]:
+        state, orig_schema, _, _ = self._read_for_mutation_unlocked(
+            need_raw_canonical=False
+        )
+        return state, orig_schema
 
     def _read_unvalidated_unlocked(self) -> dict[str, Any]:
         state, _ = self._read_with_orig_schema_unlocked()
@@ -1087,39 +1200,143 @@ class StateStore:
             self.last_sync_warning = msg
             return msg
 
+    def _commit_mutated_state_unlocked(
+        self,
+        state: dict[str, Any],
+        *,
+        after_json: str | None = None,
+    ) -> None:
+        can_reuse = (
+            after_json is not None
+            and state.get("schema_version") == SCHEMA_VERSION
+            and tuple(state.keys()) == _CANONICAL_STATE_KEYS
+        )
+        old_updated_at = state.get("updated_at")
+        old_unread = state.get("unread_task_ids")
+        old_unread_len = len(old_unread) if isinstance(old_unread, list) else -1
+        state["schema_version"] = SCHEMA_VERSION
+        new_updated_at = utc_now_iso()
+        state["updated_at"] = new_updated_at
+        validated = validate_state(state, copy_data=False)
+        spliced: str | None = None
+        if can_reuse and len(validated["unread_task_ids"]) == old_unread_len:
+            assert after_json is not None
+            spliced = _splice_updated_at_into_compact_json(
+                after_json,
+                paused=validated["paused"],
+                old_updated_at=old_updated_at,
+                new_updated_at=new_updated_at,
+            )
+        if spliced is not None:
+            payload = (spliced + "\n").encode("utf-8")
+            atomic_write_bytes(self.state_path, payload)
+            nbytes = len(payload)
+        else:
+            nbytes = atomic_write_json(self.state_path, validated, compact=True)
+        record_perf_counter("state_writes", 1)
+        record_perf_counter("state_write_bytes", nbytes)
+        self._sync_fast_flags_best_effort(validated)
+
+    def _finish_noop_unlocked(
+        self,
+        state: dict[str, Any],
+        *,
+        had_sync_warning: bool,
+    ) -> None:
+        record_perf_counter("state_noop_skips", 1)
+        if had_sync_warning or (
+            bool(state.get("paused") is True) != self.paused_flag_path.exists()
+        ):
+            self._sync_fast_flags_best_effort(state)
+
     def mutate(self, fn: Callable[[dict[str, Any]], T]) -> T:
         """Acquire StateLock, load latest state, apply fn(state), save atomically when changed."""
         self.state_dir.mkdir(parents=True, exist_ok=True)
         had_sync_warning = self.last_sync_warning is not None
         self.last_sync_warning = None
         with StateLock(self.lock_path, timeout=self.lock_timeout):
-            state_existed = self.state_path.exists()
-            state, orig_schema = self._read_with_orig_schema_unlocked()
-            self._check_runtime_allows_schema_upgrade(orig_schema)
-            before_json = (
-                json.dumps(state, ensure_ascii=False, separators=(",", ":"))
-                if (state_existed and orig_schema == SCHEMA_VERSION)
-                else None
+            state, orig_schema, state_existed, raw_canonical = (
+                self._read_for_mutation_unlocked(need_raw_canonical=True)
             )
+            self._check_runtime_allows_schema_upgrade(orig_schema)
+            before_json: str | None = None
+            if state_existed and orig_schema == SCHEMA_VERSION:
+                before_json = (
+                    raw_canonical
+                    if raw_canonical is not None
+                    else json.dumps(state, ensure_ascii=False, separators=(",", ":"))
+                )
             result = fn(state)
             self._check_runtime_allows_schema_upgrade(orig_schema)
+            after_json: str | None = None
             if before_json is not None:
                 after_json = json.dumps(
                     state, ensure_ascii=False, separators=(",", ":")
                 )
                 if after_json == before_json:
-                    record_perf_counter("state_noop_skips", 1)
-                    if had_sync_warning or (
-                        bool(state.get("paused") is True)
-                        != self.paused_flag_path.exists()
-                    ):
-                        self._sync_fast_flags_best_effort(state)
+                    self._finish_noop_unlocked(state, had_sync_warning=had_sync_warning)
                     return result
-            state["schema_version"] = SCHEMA_VERSION
-            state["updated_at"] = utc_now_iso()
-            validated = validate_state(state, copy_data=False)
-            nbytes = atomic_write_json(self.state_path, validated, compact=True)
-            record_perf_counter("state_writes", 1)
-            record_perf_counter("state_write_bytes", nbytes)
-            self._sync_fast_flags_best_effort(validated)
+            self._commit_mutated_state_unlocked(state, after_json=after_json)
+            return result
+
+    def mutate_explicit(
+        self,
+        fn: Callable[[dict[str, Any]], tuple[bool, T]],
+    ) -> T:
+        """Acquire StateLock, apply fn(state) -> (changed, result), and save only when changed.
+
+        In production runs, avoids before/after JSON serialization on unchanged paths and
+        serializes once on changed paths. In test runs, also runs the legacy JSON diff and
+        raises ExplicitMutationMismatchError if reported_changed disagrees with the real diff.
+        """
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        had_sync_warning = self.last_sync_warning is not None
+        self.last_sync_warning = None
+        verify_diff = _is_test_mode_active()
+        with StateLock(self.lock_path, timeout=self.lock_timeout):
+            state, orig_schema, state_existed, raw_canonical = (
+                self._read_for_mutation_unlocked(need_raw_canonical=verify_diff)
+            )
+            self._check_runtime_allows_schema_upgrade(orig_schema)
+            before_json: str | None = None
+            if verify_diff:
+                before_json = (
+                    raw_canonical
+                    if (
+                        state_existed
+                        and orig_schema == SCHEMA_VERSION
+                        and raw_canonical is not None
+                    )
+                    else json.dumps(state, ensure_ascii=False, separators=(",", ":"))
+                )
+            ret = fn(state)
+            if (
+                not isinstance(ret, tuple)
+                or len(ret) != 2
+                or not isinstance(ret[0], bool)
+            ):
+                raise TypeError(
+                    "mutate_explicit callback must return a (bool, result) 2-tuple"
+                )
+            reported_changed, result = ret
+            self._check_runtime_allows_schema_upgrade(orig_schema)
+
+            after_json: str | None = None
+            if before_json is not None:
+                after_json = json.dumps(
+                    state, ensure_ascii=False, separators=(",", ":")
+                )
+                actual_changed = after_json != before_json
+                if actual_changed != reported_changed:
+                    raise ExplicitMutationMismatchError(
+                        f"mutate_explicit mismatch: caller reported changed={reported_changed!r} "
+                        f"but actual state diff is changed={actual_changed!r}"
+                    )
+
+            must_write_schema = (not state_existed) or (orig_schema != SCHEMA_VERSION)
+            if not must_write_schema and not reported_changed:
+                self._finish_noop_unlocked(state, had_sync_warning=had_sync_warning)
+                return result
+
+            self._commit_mutated_state_unlocked(state, after_json=after_json)
             return result

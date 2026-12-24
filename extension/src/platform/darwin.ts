@@ -392,7 +392,7 @@ export class DarwinExtensionPlatform implements ExtensionPlatform {
   }
 
   playApprovalSound(): void {
-    // No-op on macOS in 0.8.1.
+    // Approval sound playback is not implemented on macOS.
   }
 
   buildToastInvocation(title: string, body: string): ToastInvocationSpec {

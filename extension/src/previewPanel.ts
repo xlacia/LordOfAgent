@@ -2822,7 +2822,7 @@ export class PreviewPanelManager implements vscode.Disposable {
   }
 
   /**
-   * Release all retained turn/snapshot/preview state on dispose, source switch, or abort (Audit §18.2).
+   * Release all retained turn/snapshot/preview state on dispose, source switch, or abort.
    */
   clearSessionState(): void {
     this.previewRequestSeq += 1;

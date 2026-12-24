@@ -409,9 +409,8 @@ def reorder_card(
 def _assign_member_in_state(
     state: dict[str, Any], *, card_id: str, member_key: str
 ) -> dict[str, Any]:
-    cards = _normalize_card_orders_in_state(state)
-    found = _find_card(cards, card_id)
-    if found is None:
+    raw_cards = state.get("cards")
+    if not isinstance(raw_cards, list) or _find_card(raw_cards, card_id) is None:
         raise _CardRefusal(
             {
                 "ok": False,
@@ -419,8 +418,11 @@ def _assign_member_in_state(
                 "message": f"Card not found: {card_id}",
             }
         )
-    _, dest_card = found
     resolved_member = _normalize_member_key(state, member_key)
+    cards = _normalize_card_orders_in_state(state)
+    found = _find_card(cards, card_id)
+    assert found is not None
+    _, dest_card = found
     raw_clean_member = member_key.strip()
     stale_term_alias = (
         raw_clean_member

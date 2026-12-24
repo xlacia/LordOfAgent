@@ -291,7 +291,7 @@ export function buildCardTurns24hMap(
 
 /**
  * Resolve a human-readable session display label from HubState, avoiding raw short hex IDs
- * such as "4a4dc52d" when a real label / title exists on the session record.
+ * such as "a1b2c3d4" when a real label / title exists on the session record.
  */
 export function resolveSessionDisplayLabelFromState(
   state: HubState,
@@ -305,7 +305,7 @@ export function resolveSessionDisplayLabelFromState(
   let sess: SessionRecord | undefined = cleanKey
     ? state.sessions?.[cleanKey]
     : undefined;
-  // When only a short hex prefix (e.g. "4a4dc52d") is available in handoff/receipt metadata,
+  // When only a short hex prefix (e.g. "a1b2c3d4") is available in handoff/receipt metadata,
   // resolve it against state.sessions by matching session_id or session_key prefix.
   if (!sess && rawFallback && looksHexId(rawFallback)) {
     const low = rawFallback.toLowerCase();

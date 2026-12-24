@@ -242,7 +242,7 @@ export class NotificationManager implements vscode.Disposable {
         return;
       }
 
-      // Audit §15: Snapshot-first flash claim check so already-claimed events skip hub writes.
+      // Snapshot-first flash claim check so already-claimed events skip hub writes.
       try {
         const preLatest = this.hubClient.readSnapshot();
         const existingFlash = !preLatest.corrupt

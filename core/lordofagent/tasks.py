@@ -69,7 +69,7 @@ from .schema import (
     validate_task_role,
     validate_task_status,
 )
-from .state import StateStore, atomic_write_json
+from .state import ExplicitMutationMismatchError, StateStore, atomic_write_json
 
 _CLAUDE_MODEL_RE = re.compile(
     r"(?i)(claude|anthropic|\bopus\b|\bsonnet\b|\bhaiku\b)"
@@ -702,21 +702,22 @@ def mark_task_read(
     if not mark_all and clean_tid is None:
         raise ValueError("Task ID is required unless --all is set")
 
-    def _op(state: dict[str, Any]) -> dict[str, Any]:
+    def _op(state: dict[str, Any]) -> tuple[bool, dict[str, Any]]:
         if mark_all:
             removed = mark_all_tasks_read_in_state(state)
-            return {
+            changed = len(removed) > 0
+            return changed, {
                 "ok": True,
                 "task_id": None,
                 "all": True,
-                "changed": len(removed) > 0,
+                "changed": changed,
                 "removed": removed,
                 "unread_task_ids": list(state.get("unread_task_ids", [])),
             }
         assert clean_tid is not None
         changed = mark_task_read_in_state(state, clean_tid)
         removed = [clean_tid] if changed else []
-        return {
+        return changed, {
             "ok": True,
             "task_id": clean_tid,
             "all": False,
@@ -725,7 +726,7 @@ def mark_task_read(
             "unread_task_ids": list(state.get("unread_task_ids", [])),
         }
 
-    return store.mutate(_op)
+    return store.mutate_explicit(_op)
 
 
 def mark_task_unread(
@@ -738,16 +739,18 @@ def mark_task_unread(
     if not clean_tid:
         raise ValueError("task_id must not be empty")
 
-    def _op(state: dict[str, Any]) -> dict[str, Any]:
+    def _op(state: dict[str, Any]) -> tuple[bool, dict[str, Any]]:
+        unread_before = list(state.get("unread_task_ids") or [])
         changed = mark_task_unread_in_state(state, clean_tid)
-        return {
+        mutated = state.get("unread_task_ids") != unread_before
+        return mutated, {
             "ok": True,
             "task_id": clean_tid,
             "changed": changed,
             "unread_task_ids": list(state.get("unread_task_ids", [])),
         }
 
-    return store.mutate(_op)
+    return store.mutate_explicit(_op)
 
 
 _PENDING_RECEIPT_STALE_SECONDS = 10.0
@@ -1713,27 +1716,47 @@ def _set_waiter_child_state(
     if not waiter_task_id:
         return
 
-    def _op(state: dict[str, Any]) -> None:
+    def _op(state: dict[str, Any]) -> tuple[bool, None]:
         tasks = state.get("tasks")
         if not isinstance(tasks, dict):
-            return
+            return False, None
         task = tasks.get(waiter_task_id)
         if not isinstance(task, dict):
-            return
+            return False, None
         if str(task.get("status") or "") not in ("running", "queued"):
-            return
+            return False, None
+        has_waiting_key = "waiting_on" in task
         waiting = task.get("waiting_on")
-        if not isinstance(waiting, list):
+        was_list = isinstance(waiting, list)
+        if not was_list:
             waiting = []
-        if target_id not in waiting:
+        had_target = target_id in waiting
+        if not had_target:
             waiting.append(target_id)
         task["waiting_on"] = waiting
-        if task.get("sub_state") not in ("waiting_approval", "waiting_user"):
+        has_sub_key = "sub_state" in task
+        prev_sub = task.get("sub_state")
+        if prev_sub not in ("waiting_approval", "waiting_user"):
             task["sub_state"] = "waiting_child"
-        task["updated_at"] = utc_now_iso()
+        has_upd_key = "updated_at" in task
+        prev_upd = task.get("updated_at")
+        now_ts = utc_now_iso()
+        task["updated_at"] = now_ts
+        mutated = (
+            (not has_waiting_key)
+            or (not was_list)
+            or (not had_target)
+            or (not has_sub_key and "sub_state" in task)
+            or (task.get("sub_state") != prev_sub)
+            or (not has_upd_key)
+            or (now_ts != prev_upd)
+        )
+        return mutated, None
 
     try:
-        store.mutate(_op)
+        store.mutate_explicit(_op)
+    except ExplicitMutationMismatchError:
+        raise
     except Exception:
         pass
 
@@ -1747,25 +1770,43 @@ def _clear_waiter_child_state(
     if not waiter_task_id:
         return
 
-    def _op(state: dict[str, Any]) -> None:
+    def _op(state: dict[str, Any]) -> tuple[bool, None]:
         tasks = state.get("tasks")
         if not isinstance(tasks, dict):
-            return
+            return False, None
         task = tasks.get(waiter_task_id)
         if not isinstance(task, dict):
-            return
+            return False, None
+        has_waiting_key = "waiting_on" in task
         waiting = task.get("waiting_on")
-        if isinstance(waiting, list):
+        was_list = isinstance(waiting, list)
+        if was_list:
             new_w = [x for x in waiting if x != target_id]
+            waiting_changed = len(new_w) != len(waiting)
         else:
             new_w = []
+            waiting_changed = True
         task["waiting_on"] = new_w
-        if not new_w and task.get("sub_state") == "waiting_child":
+        prev_sub = task.get("sub_state")
+        if not new_w and prev_sub == "waiting_child":
             task["sub_state"] = None
-        task["updated_at"] = utc_now_iso()
+        has_upd_key = "updated_at" in task
+        prev_upd = task.get("updated_at")
+        now_ts = utc_now_iso()
+        task["updated_at"] = now_ts
+        mutated = (
+            (not has_waiting_key)
+            or waiting_changed
+            or (task.get("sub_state") != prev_sub)
+            or (not has_upd_key)
+            or (now_ts != prev_upd)
+        )
+        return mutated, None
 
     try:
-        store.mutate(_op)
+        store.mutate_explicit(_op)
+    except ExplicitMutationMismatchError:
+        raise
     except Exception:
         pass
 
@@ -3875,14 +3916,28 @@ def take_over_task(
                 }
             )
         now = utc_now_iso()
+        new_writer = f"terminal:{clean_term}" if clean_term else None
+        prev_status = task.get("status")
+        has_writer = "writer" in task
+        prev_writer = task.get("writer")
+        has_upd = "updated_at" in task
+        prev_upd = task.get("updated_at")
         task["status"] = "taken_over"
-        task["writer"] = f"terminal:{clean_term}" if clean_term else None
+        task["writer"] = new_writer
         task["updated_at"] = now
-        mark_task_read_in_state(state, clean_tid)
-        return {"ok": True, "task_id": clean_tid, "task": copy.deepcopy(task)}
+        read_changed = mark_task_read_in_state(state, clean_tid)
+        mutated = (
+            prev_status != "taken_over"
+            or (not has_writer)
+            or prev_writer != new_writer
+            or (not has_upd)
+            or prev_upd != now
+            or read_changed
+        )
+        return mutated, {"ok": True, "task_id": clean_tid, "task": copy.deepcopy(task)}
 
     try:
-        return store.mutate(_op)
+        return store.mutate_explicit(_op)
     except _TaskRefusal as refusal:
         return refusal.payload
 
@@ -3897,7 +3952,7 @@ def dismiss_task(
     if not clean_tid:
         raise ValueError("task_id must not be empty")
 
-    def _op(state: dict[str, Any]) -> dict[str, Any]:
+    def _op(state: dict[str, Any]) -> tuple[bool, dict[str, Any]]:
         tasks = state.get("tasks", {})
         if not isinstance(tasks, dict) or clean_tid not in tasks:
             raise _TaskRefusal(
@@ -3909,10 +3964,10 @@ def dismiss_task(
             )
         tasks.pop(clean_tid)
         mark_task_read_in_state(state, clean_tid)
-        return {"ok": True, "task_id": clean_tid, "dismissed": True}
+        return True, {"ok": True, "task_id": clean_tid, "dismissed": True}
 
     try:
-        return store.mutate(_op)
+        return store.mutate_explicit(_op)
     except _TaskRefusal as refusal:
         return refusal.payload
 
@@ -4336,7 +4391,7 @@ def request_handover(
 ) -> dict[str, Any]:
     """Ask the extension to close the user's idle hub terminal holding a native session.
 
-    The user rule (2026-12-19): when a delegated resume finds the thread open in the user's
+    When a delegated resume finds the thread open in the user's
     terminal, close that terminal, let the delegated turn run, then reopen it. Only an idle session
     is released; a session mid-turn (running or waiting for approval) is refused as busy. The
     extension honours a request for HANDOVER_TTL_MS and reopens the terminal after the writer ends.
@@ -4403,22 +4458,38 @@ def request_handover(
 def set_handover_state(store: StateStore, *, session_key: str, state_name: str | None) -> dict[str, Any]:
     """Advance (`released`) or clear (None) a session's handover marker."""
 
-    def _op(state: dict[str, Any]) -> dict[str, Any]:
+    def _op(state: dict[str, Any]) -> tuple[bool, dict[str, Any]]:
         sess = state.get("sessions", {}).get(session_key)
         if not isinstance(sess, dict) or not isinstance(sess.get("handover"), dict):
-            return {"ok": True, "changed": False}
-        term_id = sess["handover"].get("term_id")
+            return False, {"ok": True, "changed": False}
+        ho = sess["handover"]
+        term_id = ho.get("term_id")
         term = state.get("terminals", {}).get(term_id) if term_id else None
-        if isinstance(term, dict):
+        term_changed = False
+        if isinstance(term, dict) and "handover_request" in term:
             term.pop("handover_request", None)
+            term_changed = True
         if state_name is None:
             sess.pop("handover", None)
+            mutated = True
         else:
-            sess["handover"]["state"] = state_name
-            sess["handover"]["updated_at"] = utc_now_iso()
-        return {"ok": True, "changed": True}
+            has_state = "state" in ho
+            prev_state = ho.get("state")
+            has_upd = "updated_at" in ho
+            prev_upd = ho.get("updated_at")
+            now_ts = utc_now_iso()
+            ho["state"] = state_name
+            ho["updated_at"] = now_ts
+            mutated = (
+                term_changed
+                or (not has_state)
+                or prev_state != state_name
+                or (not has_upd)
+                or prev_upd != now_ts
+            )
+        return mutated, {"ok": True, "changed": True}
 
-    return store.mutate(_op)
+    return store.mutate_explicit(_op)
 
 
 def format_capped_result(
@@ -4750,6 +4821,8 @@ def _inspect_wrapper_liveness(
 def _resolve_task_transcript_readonly(
     task: Mapping[str, Any],
     state: Mapping[str, Any],
+    *,
+    allow_recursive_search: bool = False,
 ) -> Path | None:
     cli = str(task.get("cli") or "").strip().lower()
     raw_tp = task.get("transcript_path")
@@ -4772,9 +4845,20 @@ def _resolve_task_transcript_readonly(
         and isinstance(cli_home, str)
         and cli_home.strip()
     ):
-        from .usage import _find_codex_rollout_by_sid
+        from .transcripts import find_codex_rollout_in_day_folders
 
-        return _find_codex_rollout_by_sid(Path(cli_home.strip()) / "sessions", nsid.strip())
+        sessions_dir = Path(cli_home.strip()) / "sessions"
+        clean_nsid = nsid.strip()
+        direct_hit = find_codex_rollout_in_day_folders(sessions_dir, clean_nsid)
+        if direct_hit is not None or not allow_recursive_search:
+            return direct_hit
+        from .usage import _find_codex_rollout_by_sid, _new_lookup_budget
+
+        return _find_codex_rollout_by_sid(
+            sessions_dir,
+            clean_nsid,
+            lookup_budget=_new_lookup_budget(non_blocking=True),
+        )
     return None
 
 
@@ -5005,6 +5089,7 @@ def _inspect_task_progress_in_state(
     *,
     now_dt: datetime,
     liveness_fn: Callable[[int, int | None], tuple[str, int | None]] | None = None,
+    allow_recursive_search: bool = False,
 ) -> dict[str, Any]:
     clean_tid = str(task.get("task_id") or "")
     status = str(task.get("status") or "")
@@ -5013,7 +5098,9 @@ def _inspect_task_progress_in_state(
     wpid = task.get("wrapper_pid")
 
     log_dt = _stat_mtime_utc(task.get("log_path"))
-    tpath = _resolve_task_transcript_readonly(task, state)
+    tpath = _resolve_task_transcript_readonly(
+        task, state, allow_recursive_search=allow_recursive_search
+    )
     trans_dt = _stat_mtime_utc(tpath)
     if cli == "agy" and tpath is not None and tpath.name == "transcript.jsonl":
         full_sib_dt = _stat_mtime_utc(tpath.parent / "transcript_full.jsonl")
@@ -5094,6 +5181,7 @@ def inspect_task_progress(
     task_id: str,
     now_fn: Callable[[], datetime] | None = None,
     liveness_fn: Callable[[int, int | None], tuple[str, int | None]] | None = None,
+    config_dir: str | Path | None = None,
     env: Mapping[str, str] | None = None,
     proc_map: Mapping[int, tuple[int, str]] | None = None,
     get_ancestors: Callable[[], Sequence[int]] | None = None,
@@ -5143,9 +5231,15 @@ def inspect_task_progress(
                 "message": f"Task not found: {clean_tid}",
             },
         )
+    from .transcripts import read_account_usage_files_enabled
+
     now_dt = _resolve_now_utc(now_fn)
     snap = _inspect_task_progress_in_state(
-        state, task, now_dt=now_dt, liveness_fn=liveness_fn
+        state,
+        task,
+        now_dt=now_dt,
+        liveness_fn=liveness_fn,
+        allow_recursive_search=read_account_usage_files_enabled(config_dir, env=env),
     )
     if wid:
         snap["work_id"] = wid
@@ -5214,6 +5308,7 @@ def wait_for_task(
     liveness_fn: Callable[[int, int | None], tuple[str, int | None]] | None = None,
     now_fn: Callable[[], datetime] | None = None,
     waiter_task_id: str | None = None,
+    config_dir: str | Path | None = None,
     env: Mapping[str, str] | None = None,
     proc_map: Mapping[int, tuple[int, str]] | None = None,
     get_ancestors: Callable[[], Sequence[int]] | None = None,
@@ -5269,10 +5364,16 @@ def wait_for_task(
     )
     deadline_mono = (time.monotonic() + float(timeout)) if timeout is not None else None
 
-    def _stat_sig(p: Path) -> tuple[int, int] | None:
+    def _stat_sig(p: Path) -> tuple[int, int, int, int, int] | None:
         try:
             st = p.stat()
-            return (int(st.st_mtime_ns), int(st.st_size))
+            return (
+                int(st.st_dev),
+                int(st.st_ino),
+                int(st.st_mtime_ns),
+                int(st.st_ctime_ns),
+                int(st.st_size),
+            )
         except OSError:
             return None
 
@@ -5291,10 +5392,11 @@ def wait_for_task(
         else max(5.0, step)
     )
     cached_state: dict[str, Any] | None = None
-    last_state_sig: tuple[int, int] | None = None
-    last_inbox_sig: tuple[int, int] | None = None
+    last_state_sig: tuple[int, int, int, int, int] | None = None
+    last_inbox_sig: tuple[int, int, int, int, int] | None = None
     last_reconcile_mono = -1e9
     initial_preloaded_state: dict[str, Any] | None = state_pre
+    initial_state_sig = _stat_sig(store.state_path)
 
     _set_waiter_child_state(store, eff_waiter_tid, clean_tid)
     try:
@@ -5306,27 +5408,48 @@ def wait_for_task(
                 cached_state is None
                 or (now_mono - last_reconcile_mono) >= reconcile_cadence
             )
-            state_changed = cached_state is None or cur_state_sig != last_state_sig
+            state_changed = (
+                cached_state is None
+                or cur_state_sig != last_state_sig
+                or (cur_state_sig is not None and cur_state_sig[1] == 0)
+            )
 
             if need_reconcile:
+                sig_before_rec = cur_state_sig
+                use_preloaded = (
+                    initial_preloaded_state
+                    if (
+                        initial_preloaded_state is not None
+                        and sig_before_rec == initial_state_sig
+                    )
+                    else (cached_state if not state_changed else None)
+                )
+                initial_preloaded_state = None
                 rec_out = reconcile_tasks(
                     store,
                     get_start_time_ms=get_start_time_ms,
                     liveness_fn=liveness_fn,
                     return_state=True,
                     check_cpu_watchdog=(liveness_fn is None and get_start_time_ms is None),
-                    preloaded_state=initial_preloaded_state,
+                    preloaded_state=use_preloaded,
                 )
-                initial_preloaded_state = None
-                state = rec_out["state"]
+                if rec_out.get("count") or (
+                    use_preloaded is not None and rec_out["state"] is not use_preloaded
+                ):
+                    sig_before_load = _stat_sig(store.state_path)
+                    state = store.load()
+                    last_state_sig = sig_before_load
+                else:
+                    state = rec_out["state"]
+                    last_state_sig = sig_before_rec
                 cached_state = state
-                last_state_sig = _stat_sig(store.state_path)
                 last_inbox_sig = cur_inbox_sig
                 last_reconcile_mono = time.monotonic()
             elif state_changed:
+                sig_before_load = cur_state_sig
                 state = store.load()
                 cached_state = state
-                last_state_sig = cur_state_sig
+                last_state_sig = sig_before_load
                 last_inbox_sig = cur_inbox_sig
             else:
                 state = cached_state
@@ -5534,8 +5657,16 @@ def wait_for_task(
                     )
                     now_dt = _resolve_now_utc(now_fn)
                     if now_dt >= effective_deadline_dt:
+                        from .transcripts import read_account_usage_files_enabled
+
                         progress = _inspect_task_progress_in_state(
-                            state, task, now_dt=now_dt, liveness_fn=liveness_fn
+                            state,
+                            task,
+                            now_dt=now_dt,
+                            liveness_fn=liveness_fn,
+                            allow_recursive_search=read_account_usage_files_enabled(
+                                config_dir, env=env
+                            ),
                         )
                         elapsed_base_dt = base_start_dt or now_dt
                         elapsed_s = round(
@@ -7486,17 +7617,18 @@ def claim_flash_event(
     if limit < 0:
         raise ValueError("max_entries must be non-negative")
 
-    def _op(state: dict[str, Any]) -> dict[str, Any]:
+    def _op(state: dict[str, Any]) -> tuple[bool, dict[str, Any]]:
         events = state.get("flash_events")
         if not isinstance(events, dict):
             events = {}
             state["flash_events"] = events
+        before_empty = len(events) == 0
         now = utc_now_iso()
         existing = events.get(clean_key)
 
         if not monitor_only:
             if clean_key in events:
-                return {
+                return False, {
                     "ok": True,
                     "event_key": clean_key,
                     "deduped": True,
@@ -7506,7 +7638,8 @@ def claim_flash_event(
                 }
             events[clean_key] = {"claimed_at": now, "monitor_flashed": False}
             _prune_flash_events(events, max_entries=limit, preserve_key=clean_key)
-            return {
+            mutated = not (limit == 0 and before_empty)
+            return mutated, {
                 "ok": True,
                 "event_key": clean_key,
                 "deduped": False,
@@ -7517,7 +7650,7 @@ def claim_flash_event(
 
         if isinstance(existing, dict):
             if bool(existing.get("monitor_flashed")):
-                return {
+                return False, {
                     "ok": True,
                     "event_key": clean_key,
                     "deduped": True,
@@ -7529,7 +7662,7 @@ def claim_flash_event(
             if not existing.get("claimed_at"):
                 existing["claimed_at"] = now
             _prune_flash_events(events, max_entries=limit, preserve_key=clean_key)
-            return {
+            return True, {
                 "ok": True,
                 "event_key": clean_key,
                 "deduped": False,
@@ -7541,7 +7674,8 @@ def claim_flash_event(
         claimed_at = existing if isinstance(existing, str) and existing.strip() else now
         events[clean_key] = {"claimed_at": claimed_at, "monitor_flashed": True}
         _prune_flash_events(events, max_entries=limit, preserve_key=clean_key)
-        return {
+        mutated = not (limit == 0 and before_empty)
+        return mutated, {
             "ok": True,
             "event_key": clean_key,
             "deduped": False,
@@ -7550,19 +7684,21 @@ def claim_flash_event(
             "count": len(events),
         }
 
-    return store.mutate(_op)
+    return store.mutate_explicit(_op)
 
 
 def _mark_flash_event_monitor_flashed(store: StateStore, event_key: str) -> None:
-    def _op(state: dict[str, Any]) -> None:
+    def _op(state: dict[str, Any]) -> tuple[bool, None]:
         events = state.get("flash_events")
         if not isinstance(events, dict):
-            return
+            return False, None
         entry = events.get(event_key)
         if isinstance(entry, dict) and not entry.get("monitor_flashed"):
             entry["monitor_flashed"] = True
+            return True, None
+        return False, None
 
-    store.mutate(_op)
+    store.mutate_explicit(_op)
 
 
 def _collect_card_wt_flash_criteria(

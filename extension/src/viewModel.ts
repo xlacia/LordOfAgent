@@ -219,7 +219,7 @@ export interface StatusBadgeSpec {
 }
 
 /**
- * Canonical v0.8.4 S1 status icon mapping shared across sidebar, monitor, and notifications.
+ * Canonical status icon mapping shared across sidebar, monitor, and notifications.
  * Uses only standard Unicode symbols available in default Windows/macOS VS Code fonts (no colour emoji).
  */
 export function getStatusBadgeSpec(
@@ -362,7 +362,7 @@ export function sanitizeSecondaryModelDisplay(
 }
 
 /**
- * S2: Return open LoA pending_reopen terminal matching `sess` when `reopen_term_id` points to a
+ * Return open LoA pending_reopen terminal matching `sess` when `reopen_term_id` points to a
  * live hub-created terminal awaiting confirmation for `sess.session_key`.
  */
 export function resolveLivePendingReopenTerminal(
@@ -394,7 +394,7 @@ export function resolveLivePendingReopenTerminal(
 }
 
 /**
- * B1: A session may show a blue dot (your_turn / unseen_reply) ONLY when it is bound or
+ * A session may show a blue dot (your_turn / unseen_reply) ONLY when it is bound or
  * pending-reopen to a live LoA interactive terminal and is not a task wrapper or native sub-agent.
  */
 export function isLiveLoaInteractiveSession(
@@ -1796,7 +1796,7 @@ export function classifyTurnsFromState(
     ? state.ledger?.[sourceKey]?.[targetKey] ?? {}
     : {};
 
-  // S6: Invalidate delivered ledger entries from the first turn where active fingerprints disagree or end.
+  // Invalidate delivered ledger entries from the first turn where active fingerprints disagree or end.
   let divergenceTurn = Infinity;
   const srcSess = state.sessions[sourceKey];
   if (srcSess && Array.isArray(srcSess.turn_fingerprints)) {
@@ -3546,7 +3546,7 @@ export function computeItemRewindWarning(
   const itemFps = item.source_turn_fps ?? null;
   const rewoundTurns: number[] = [];
 
-  // R12: never flag a turn as rewound solely because hook-maintained turn_count
+  // Never flag a turn as rewound solely because hook-maintained turn_count
   // or turn_fingerprints lags behind the transcript (for example notification-started
   // turns where no UserPromptSubmit fired). Treat missing/absent fingerprints as
   // unknown and flag ONLY on a real fingerprint mismatch or a detected divergence.
@@ -3812,7 +3812,7 @@ export interface TaskStuckHint {
   label: string | null;
 }
 
-/** P0-live: Informational stuck-round visibility (never auto-kills). */
+/** Informational stuck-round visibility (never auto-kills). */
 export function computeTaskStuckHint(
   task: Pick<
     TaskRecord,
@@ -5120,9 +5120,11 @@ export function buildEffectiveWorksView(
   };
 }
 
+/** `worksView` lets a caller that asks for many tasks pass the view it already built from the same state. */
 export function resolveTaskOwnerRef(
   state: HubState,
-  taskOrWorkId: string | TaskRecord
+  taskOrWorkId: string | TaskRecord,
+  worksView?: EffectiveWorksViewResult
 ): WorkOwnerRef {
   const works = state.works ?? {};
   const tasks = state.tasks ?? {};
@@ -5140,7 +5142,7 @@ export function resolveTaskOwnerRef(
     if (tasks[cleanId]) {
       task = tasks[cleanId];
     } else if (cleanId.startsWith("work_inferred_")) {
-      const ev = buildEffectiveWorksView(state);
+      const ev = worksView ?? buildEffectiveWorksView(state);
       const found = ev.worksById.get(cleanId);
       if (found) {
         return found.ownerRef;
@@ -5183,7 +5185,7 @@ export function resolveTaskOwnerRef(
 
   // Resolve merged inferred work so follow-up rounds inherit root owner_ref
   if (cleanId && tasks[cleanId]) {
-    const ev = buildEffectiveWorksView(state);
+    const ev = worksView ?? buildEffectiveWorksView(state);
     const wid = ev.roundToWorkId.get(cleanId);
     const ew = wid ? ev.worksById.get(wid) : undefined;
     if (ew) {
@@ -5221,9 +5223,10 @@ export function resolveTaskOwnerRef(
 
 export function isTaskUserOwned(
   state: HubState,
-  taskOrWorkId: string | TaskRecord
+  taskOrWorkId: string | TaskRecord,
+  worksView?: EffectiveWorksViewResult
 ): boolean {
-  return isWorkUserOwned(resolveTaskOwnerRef(state, taskOrWorkId));
+  return isWorkUserOwned(resolveTaskOwnerRef(state, taskOrWorkId, worksView));
 }
 
 export function filterUserOwnedUnreadIds(
@@ -6241,7 +6244,7 @@ export function computeTaskCompletionTransitions(
     const isWaitAttention =
       effStatus === "waiting_approval" || effStatus === "waiting_user";
 
-    // Section D: waiting_approval / waiting_user ALWAYS triggers attention flash regardless of owner;
+    // waiting_approval / waiting_user always triggers attention flash regardless of owner;
     // completed / failed unread, popup, and flash apply ONLY when user-owned (human / card).
     if (isWaitAttention) {
       attentionEvents.push(task);
@@ -7440,7 +7443,7 @@ function buildConversationGroup(
 
 /**
  * Build the single global task ownership forest by task_id BEFORE card/view partitioning.
- * Both Sidebar and Monitor (plus S2 timeline) derive their hierarchies from this model.
+ * Both Sidebar and Monitor (plus timeline) derive their hierarchies from this model.
  */
 export function buildOwnershipModel(
   state: HubState,
@@ -7485,7 +7488,7 @@ export function buildOwnershipModel(
     unreadTaskIds: rawUnreadSet,
   });
 
-  // Strict Section D: filter unread IDs so model-owned tasks/works NEVER get unread dots
+  // Filter unread IDs so model-owned tasks/works never get unread dots
   const unreadSet = new Set<string>();
   const workByRepTaskId = new Map<string, EffectiveWorkViewEntry>();
   const worksById = new Map<string, WorkRecord>();
@@ -7861,7 +7864,7 @@ export function buildOwnershipModel(
     }
   }
 
-  // Step 2b (v0.8.4 B1): Nest native sub-agent sessions that expose a parent conversation ID
+  // Step 2b: Nest native sub-agent sessions that expose a parent conversation ID
   // under their parent conversation like child tasks (never user-owned, zero blue dots).
   const taskCoveredSessions = new Set<string>();
   for (const t of allTasksById.values()) {
@@ -8476,7 +8479,7 @@ export function formatUsdCost(usd: number | null | undefined): string {
 }
 
 /**
- * V91 calibrated weighted-token rate thresholds (eq-tokens / min), shared across all rows, CLIs & windows.
+ * Calibrated weighted-token rate thresholds (eq-tokens / min), shared across all rows, CLIs & windows.
  * Levels (eq-tokens / min):
  *   level 0 = confirmed zero, 1 = <10k/m, 2 = 10k-50k/m, 3 = 50k-200k/m, 4 = 200k-800k/m, 5 = >=800k/m, null = unknown.
  */
@@ -8918,7 +8921,7 @@ function lookupInMemoryPoolCalibration(
 }
 
 /**
- * Codex §6 round-specific usage & rate resolver:
+ * Round-specific usage & rate resolver:
  * 1. NEVER falls back to usageSnapshot.works[work_id].
  * 2. Frozen final task.usage beats stale/in_progress/unavailable usageSnapshot.tasks[task_id].
  * 3. Respects observation_quality so missing != $0.00 / level 0.
@@ -9121,7 +9124,7 @@ export function resolveRoundUsage(
     weeklyShareReason = null;
   }
 
-  // T4 in-memory pool calibration lookup & quota %/hour rate conversion
+  // In-memory pool calibration lookup & quota %/hour rate conversion
   let matchedCal: PoolCalibrationRecord | null = null;
   if (quality !== "unknown" && obsQuality !== "no_usage" && weightedTokens !== null) {
     const exactPoolKey = snapRec?.weekly_share_pool_key ?? null;
@@ -9400,7 +9403,7 @@ export function buildTaskUsageDisplay(
               normTok.total > 0
           );
 
-    // T4 in-memory weekly share from frozen record, live snapshot record, or pool_calibrations
+    // In-memory weekly share from frozen record, live snapshot record, or pool_calibrations
     const liveRecAny = liveRec as Record<string, unknown> | undefined;
     let sharePct =
       typeof task.usage.weekly_share_pct === "number"
@@ -9626,7 +9629,7 @@ export function buildTaskUsageDisplay(
     };
   }
 
-  // Section B: running tasks waiting for CLI final output MUST show "进行中", NEVER "费用未知" or "$0"
+  // Running tasks waiting for CLI final output must show "进行中", never "费用未知" or "$0"
   if (usageStatus === "in_progress") {
     const inProgressLabel =
       typeof recAny.usage_label === "string" && recAny.usage_label.trim()
@@ -11553,7 +11556,7 @@ export function buildMonitorTimelineViewModel(
     }
   }
 
-  // V91 T3: Main conversation rows (heat strip for Claude/Codex profiles, unknown hollow bar for active agy sessions)
+  // Main conversation rows (heat strip for Claude/Codex profiles, unknown hollow bar for active agy sessions)
   const mainProfiles =
     usageSnapshot && usageSnapshot.ok && usageSnapshot.main_sessions
       ? usageSnapshot.main_sessions
@@ -13071,7 +13074,7 @@ export function buildMonitorViewModel(
     }
   );
 
-  // Build W2 cardGroups from ownership buckets
+  // Build cardGroups from ownership buckets
   const cardGroups: MonitorCardGroupModel[] = [];
   const treeCtx = {
     nowMs,
@@ -14899,7 +14902,7 @@ export function buildCardSidebarViewModel(
     };
   });
 
-  // Build ungrouped W2 section (recognised CLI sessions not in any card with delegated tasks + cardless orphan tasks)
+  // Build ungrouped section (recognised CLI sessions not in any card with delegated tasks + cardless orphan tasks)
   const ug = ownership.ungroupedBucket;
   const ungroupedConversations: SidebarConversationNodeModel[] = ug.conversations
     .filter((conv) => isRecognisedUnassignedConversation(conv, state))

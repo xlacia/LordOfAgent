@@ -1,5 +1,5 @@
 /**
- * Test-only performance instrumentation counters (Audit §20.4).
+ * Test-only performance instrumentation counters.
  * Zero overhead when disabled (only enabled explicitly in tests or via LORDOFAGENT_PERF_COUNTERS=1).
  */
 

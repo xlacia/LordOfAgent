@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import os
@@ -428,6 +429,55 @@ def _build_area_readiness(
     }
 
 
+def mask_account_identity(value: str | None) -> str | None:
+    """Mask an email or account ID while keeping distinct accounts distinguishable."""
+    if not isinstance(value, str) or not value.strip():
+        return value
+    s = value.strip()
+    if "@" in s and " " not in s:
+        local, domain = s.split("@", 1)
+        if local and domain and "@" not in domain:
+            if len(local) <= 3:
+                return f"{local[0]}***@{domain}"
+            return f"{local[0]}***{local[-1]}@{domain}"
+    if len(s) <= 4:
+        return f"{s[0]}***"
+    if len(s) <= 8:
+        return f"{s[:2]}***{s[-1]}"
+    return f"{s[:4]}***{s[-4:]}"
+
+
+def _mask_doctor_accounts_and_deps(
+    deps: Mapping[str, Mapping[str, Any]],
+    accounts: Mapping[str, Mapping[str, Any]],
+) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
+    """Return copies of doctor dependencies and accounts with account emails/IDs masked."""
+    masked_deps = copy.deepcopy(dict(deps))
+    masked_accts = copy.deepcopy(dict(accounts))
+    for cli_name in SUPPORTED_CLIS:
+        acct = masked_accts.get(cli_name)
+        dep = masked_deps.get(cli_name)
+        raw_id = (
+            acct.get("account_id")
+            if isinstance(acct, dict)
+            else (dep.get("account_id") if isinstance(dep, dict) else None)
+        )
+        if not isinstance(raw_id, str) or not raw_id.strip():
+            continue
+        masked_id = mask_account_identity(raw_id)
+        if isinstance(acct, dict):
+            acct["account_id"] = masked_id
+            if acct.get("account_key") == raw_id:
+                acct["account_key"] = masked_id
+            if acct.get("account_label") == raw_id:
+                acct["account_label"] = masked_id
+        if isinstance(dep, dict):
+            dep["account_id"] = masked_id
+            if dep.get("account_label") == raw_id:
+                dep["account_label"] = masked_id
+    return masked_deps, masked_accts
+
+
 def format_doctor_report(report: Mapping[str, Any]) -> str:
     """Render concise human-readable diagnostic report."""
     ext = report.get("extension") or {}
@@ -512,6 +562,19 @@ def format_doctor_report(report: Mapping[str, Any]) -> str:
         f"{'Dependencies':<20}{deps_line}",
         f"{'Readiness':<20}{readiness_line}",
     ]
+    accounts_map = report.get("accounts") or {}
+    acct_parts: list[str] = []
+    for cli_name in ("codex", "agy", "claude"):
+        ainfo = accounts_map.get(cli_name) if isinstance(accounts_map, Mapping) else None
+        dinfo = deps.get(cli_name) if isinstance(deps, Mapping) else None
+        aid = (ainfo.get("account_id") if isinstance(ainfo, Mapping) else None) or (
+            dinfo.get("account_id") if isinstance(dinfo, Mapping) else None
+        )
+        if isinstance(aid, str) and aid.strip():
+            acct_parts.append(f"{cli_name}={aid.strip()}")
+    if acct_parts:
+        acct_suffix = " (masked; use --full to show)" if report.get("accounts_masked") else ""
+        lines.append(f"{'Accounts':<20}{', '.join(acct_parts)}{acct_suffix}")
     warnings = report.get("warnings") or []
     if warnings:
         lines.append("")
@@ -527,6 +590,7 @@ def run_doctor(
     config_dir: str | Path | None = None,
     runtime_dir: str | Path | None = None,
     env: Mapping[str, str] | None = None,
+    full: bool = False,
 ) -> dict[str, Any]:
     """Run read-only environment, runtime, executor, hook, config, and policy diagnostics."""
     em = os.environ if env is None else env
@@ -765,6 +829,13 @@ def run_doctor(
         and deps_report["python"].get("compatible", True)
     )
 
+    out_deps = deps_report
+    out_accounts = accounts_report
+    if not full:
+        out_deps, out_accounts = _mask_doctor_accounts_and_deps(
+            deps_report, accounts_report
+        )
+
     report: dict[str, Any] = {
         "ok": overall_ok,
         "healthy": bool(overall_ok and hooks_report["ok"] and not version_mismatch),
@@ -777,8 +848,9 @@ def run_doctor(
         "hooks": hooks_report,
         "config": config_report,
         "policy": policy_report,
-        "dependencies": deps_report,
-        "accounts": accounts_report,
+        "dependencies": out_deps,
+        "accounts": out_accounts,
+        "accounts_masked": not bool(full),
         "readiness": readiness_report,
         "version_mismatch": version_mismatch,
         "warnings": warnings,

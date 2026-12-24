@@ -30,10 +30,10 @@ Files inside `<state_dir>`:
   "schema_version": 2,
   "updated_at": "2026-12-17T14:00:00Z",
   "targets": {
-    "codex:5afc783e-7a62-725d-8ae7-a28f3dabec9c": {
+    "codex:00000000-0000-7000-8000-000000000001": {
       "batch_id": "b_1a2b3c4d5e6f",
       "cli": "codex",
-      "session_id": "5afc783e-7a62-725d-8ae7-a28f3dabec9c",
+      "session_id": "00000000-0000-7000-8000-000000000001",
       "term_id": "term_01",
       "item_count": 1
     }

@@ -362,7 +362,7 @@ export class TerminalManager implements vscode.Disposable {
       ? "pending"
       : "compatible";
     this.initialCompatSettled = !this.awaitInitialCompatibility;
-    // Audit §11.1: Pre-fetch PID start times for all open terminals in ONE batched native hub call.
+    // Pre-fetch PID start times for all open terminals in one batched native hub call.
     if (!this.hasCustomStartTimeFn && vscode.window.terminals.length > 0) {
       void this.prefetchTerminalPids(vscode.window.terminals);
     }
@@ -397,7 +397,7 @@ export class TerminalManager implements vscode.Disposable {
       () => void this.reapDeadTerminals({ useLease: true }),
       30000
     );
-    // Audit §10.1: Event-driven handovers (watcher + earliest-deadline timer);
+    // Event-driven handovers (watcher + earliest-deadline timer);
     // keep only a low-frequency 60s missed-event recovery check instead of a 1.5s poll.
     // VS Code has no title-change event; comparing a few in-memory strings costs nothing measurable.
     const titleTimer = setInterval(() => {
@@ -2819,7 +2819,7 @@ export class TerminalManager implements vscode.Disposable {
       ) {
         return;
       }
-      // Audit §11.2: Check AFTER earlier focusQueue ops settle so out-of-order focus races are never skipped.
+      // Check after earlier focusQueue ops settle so out-of-order focus races are never skipped.
       const settledSnap = this.hubClient.readSnapshot();
       const termRecNow = !settledSnap.corrupt
         ? settledSnap.state.terminals?.[termId]
@@ -3821,7 +3821,7 @@ export class TerminalManager implements vscode.Disposable {
   }
 
   resolveLaunchBackend(): TerminalBackendKind {
-    // 0.9.2 user ruling: public build creates VS Code integrated terminals only.
+    // Public builds create VS Code integrated terminals only.
     // Historical windowsTerminal/iterm2 records in state.json continue to be read and reaped naturally.
     return "vscode";
   }
@@ -5127,16 +5127,35 @@ export class TerminalManager implements vscode.Disposable {
             abortForTargetConfigChange(term);
           }
 
-          let regRes;
+          const useCombinedCardReg =
+            Boolean(options?.cardId) &&
+            typeof this.hubClient.registerTerminalInCard === "function" &&
+            (typeof this.hubClient.getSupportsRegisterTerminalInCard !==
+              "function" ||
+              this.hubClient.getSupportsRegisterTerminalInCard());
+
+          let regRes: Awaited<ReturnType<HubClient["registerTerminalInCard"]>>;
           try {
-            regRes = await this.hubClient.registerTerminal({
-              termId,
-              cli,
-              label,
-              createdByHub: true,
-              shellPid: pid,
-              ...(targetSnap ? { expectedTargetConfig: targetSnap } : {}),
-            });
+            if (useCombinedCardReg && options?.cardId) {
+              regRes = await this.hubClient.registerTerminalInCard({
+                termId,
+                cli,
+                label,
+                createdByHub: true,
+                shellPid: pid,
+                assignCardId: options.cardId,
+                ...(targetSnap ? { expectedTargetConfig: targetSnap } : {}),
+              });
+            } else {
+              regRes = await this.hubClient.registerTerminal({
+                termId,
+                cli,
+                label,
+                createdByHub: true,
+                shellPid: pid,
+                ...(targetSnap ? { expectedTargetConfig: targetSnap } : {}),
+              });
+            }
           } catch (regErr) {
             if (!matchesPinnedTarget()) {
               abortForTargetConfigChange(term);
@@ -5162,38 +5181,46 @@ export class TerminalManager implements vscode.Disposable {
           });
 
           if (options?.cardId) {
-            if (!matchesPinnedTarget()) {
-              this.closedTermIds.add(termId);
-              this.unverifiedEnvTerminals.delete(term);
-              this.rejectedEnvTerminals.add(term);
-              this.evictTerminalMapping(term, termId);
-              if (this.activeTargetKey === `term:${termId}`) {
-                this.activeTargetKey = null;
-                this.onActiveTargetChangedEmitter.fire(null);
-              }
-              if (!this.disposed) {
+            if (useCombinedCardReg) {
+              if (regRes.card_assign && !regRes.card_assign.ok) {
                 void vscode.window.showWarningMessage(
-                  "终端启动期间状态目录或核心配置已切换，已取消登记以避免跨目录写入。"
+                  `终端已登记，但加入卡片失败：${regRes.card_assign.message}`
                 );
               }
-              return;
-            }
-            try {
-              const addRes = await this.hubClient.cardAdd(
-                options.cardId,
-                `term:${termId}`
-              );
-              if (!addRes.ok) {
+            } else {
+              if (!matchesPinnedTarget()) {
+                this.closedTermIds.add(termId);
+                this.unverifiedEnvTerminals.delete(term);
+                this.rejectedEnvTerminals.add(term);
+                this.evictTerminalMapping(term, termId);
+                if (this.activeTargetKey === `term:${termId}`) {
+                  this.activeTargetKey = null;
+                  this.onActiveTargetChangedEmitter.fire(null);
+                }
+                if (!this.disposed) {
+                  void vscode.window.showWarningMessage(
+                    "终端启动期间状态目录或核心配置已切换，已取消登记以避免跨目录写入。"
+                  );
+                }
+                return;
+              }
+              try {
+                const addRes = await this.hubClient.cardAdd(
+                  options.cardId,
+                  `term:${termId}`
+                );
+                if (!addRes.ok) {
+                  void vscode.window.showWarningMessage(
+                    `终端已登记，但加入卡片失败：${addRes.message}`
+                  );
+                }
+              } catch (cardErr) {
+                const msg =
+                  cardErr instanceof Error ? cardErr.message : String(cardErr);
                 void vscode.window.showWarningMessage(
-                  `终端已登记，但加入卡片失败：${addRes.message}`
+                  `终端已登记，但加入卡片失败：${msg}`
                 );
               }
-            } catch (cardErr) {
-              const msg =
-                cardErr instanceof Error ? cardErr.message : String(cardErr);
-              void vscode.window.showWarningMessage(
-                `终端已登记，但加入卡片失败：${msg}`
-              );
             }
           }
         } finally {
@@ -5315,38 +5342,137 @@ export class TerminalManager implements vscode.Disposable {
       return this.createLegacyHubTerminal(cli, label, options);
     }
 
+    const targetSnap: HubTargetConfigSnapshot | null =
+      typeof this.hubClient.snapshotTargetConfig === "function"
+        ? this.hubClient.snapshotTargetConfig()
+        : null;
+    const pinnedStateDir = targetSnap
+      ? targetSnap.stateDir
+      : this.hubClient.getStateDir();
+    const matchesPinnedTarget = (): boolean =>
+      !targetSnap ||
+      typeof this.hubClient.matchesTargetConfig !== "function" ||
+      this.hubClient.matchesTargetConfig(targetSnap);
+    const abortForTargetConfigChange = (termIdToAbort?: string): never => {
+      if (termIdToAbort) {
+        this.closedTermIds.add(termIdToAbort);
+      }
+      if (!this.disposed) {
+        void vscode.window.showWarningMessage(
+          "终端启动期间状态目录或核心配置已切换，已取消登记以避免跨目录写入。"
+        );
+      }
+      throw new Error(
+        `Terminal ${termIdToAbort ?? "<pending>"} aborted after target configuration changed`
+      );
+    };
+
     const effBackend = this.resolveLaunchBackend();
     const launchSpec = await this.resolveCliAccountLaunchSpec(cli);
+    if (!matchesPinnedTarget()) {
+      abortForTargetConfigChange();
+    }
     const useFloating = options?.floating !== false;
     const terminalName = useFloating
       ? buildHubTerminalTitle(cli, label, options?.cardName)
       : label;
 
     const termId = `term_${crypto.randomBytes(5).toString("hex")}`;
+    let registeredInState = false;
     await this.enqueueTerminalOp(termId, async () => {
-      if (this.closedTermIds.has(termId)) {
+      if (this.disposed || this.closedTermIds.has(termId)) {
         return;
       }
-      await this.hubClient.registerTerminal({
-        termId,
-        cli,
-        label,
-        createdByHub: true,
-        backend: effBackend,
-        ...(effBackend === "windowsTerminal" ? { wtTabTitle: terminalName } : {}),
-      });
-      if (options?.cardId) {
-        const addRes = await this.hubClient.cardAdd(
-          options.cardId,
-          `term:${termId}`
-        );
-        if (!addRes.ok) {
-          void vscode.window.showWarningMessage(
-            `终端已登记，但加入卡片失败：${addRes.message}`
+      if (!matchesPinnedTarget()) {
+        abortForTargetConfigChange(termId);
+      }
+      if (
+        options?.cardId &&
+        typeof this.hubClient.registerTerminalInCard === "function"
+      ) {
+        let regRes;
+        try {
+          regRes = await this.hubClient.registerTerminalInCard({
+            termId,
+            cli,
+            label,
+            createdByHub: true,
+            backend: effBackend,
+            ...(effBackend === "windowsTerminal"
+              ? { wtTabTitle: terminalName }
+              : {}),
+            assignCardId: options.cardId,
+            ...(targetSnap ? { expectedTargetConfig: targetSnap } : {}),
+          });
+        } catch (regErr) {
+          if (!matchesPinnedTarget()) {
+            abortForTargetConfigChange(termId);
+          }
+          throw regErr;
+        }
+        if (regRes && !regRes.ok) {
+          throw new Error(
+            regRes.message || `registerTerminalInCard failed for ${termId}`
           );
+        }
+        registeredInState = true;
+        if (regRes?.card_assign && !regRes.card_assign.ok) {
+          void vscode.window.showWarningMessage(
+            `终端已登记，但加入卡片失败：${regRes.card_assign.message}`
+          );
+        }
+      } else {
+        let regRes;
+        try {
+          regRes = await this.hubClient.registerTerminal({
+            termId,
+            cli,
+            label,
+            createdByHub: true,
+            backend: effBackend,
+            ...(effBackend === "windowsTerminal"
+              ? { wtTabTitle: terminalName }
+              : {}),
+            ...(targetSnap ? { expectedTargetConfig: targetSnap } : {}),
+          });
+        } catch (regErr) {
+          if (!matchesPinnedTarget()) {
+            abortForTargetConfigChange(termId);
+          }
+          throw regErr;
+        }
+        if (regRes && !regRes.ok) {
+          throw new Error(
+            regRes.message || `registerTerminal failed for ${termId}`
+          );
+        }
+        registeredInState = true;
+        if (options?.cardId) {
+          if (!matchesPinnedTarget()) {
+            abortForTargetConfigChange(termId);
+          }
+          const addRes = await this.hubClient.cardAdd(
+            options.cardId,
+            `term:${termId}`
+          );
+          if (!addRes.ok) {
+            void vscode.window.showWarningMessage(
+              `终端已登记，但加入卡片失败：${addRes.message}`
+            );
+          }
         }
       }
     });
+
+    if (!matchesPinnedTarget()) {
+      abortForTargetConfigChange(termId);
+    }
+    if (this.disposed || this.closedTermIds.has(termId)) {
+      if (registeredInState) {
+        await this.hubClient.closeTerminal(termId).catch(() => undefined);
+      }
+      return termId;
+    }
 
     if (this.isExternalBackend(effBackend)) {
       const rawPrelude = getApplicationStringSetting("terminalPrelude", "").trim();
@@ -5446,11 +5572,16 @@ export class TerminalManager implements vscode.Disposable {
           cwd: options?.cwd,
           targetKeyAfterLaunch: `term:${termId}`,
           windowKey: options?.cardId ?? null,
-          envOverrides: launchSpec.envOverrides,
+          envOverrides: {
+            ...launchSpec.envOverrides,
+            LORDOFAGENT_STATE_DIR: pinnedStateDir,
+          },
         });
       } catch (err) {
         this.closedTermIds.add(termId);
-        await this.hubClient.closeTerminal(termId).catch(() => undefined);
+        if (matchesPinnedTarget()) {
+          await this.hubClient.closeTerminal(termId).catch(() => undefined);
+        }
         throw err;
       }
       return termId;
@@ -5468,7 +5599,7 @@ export class TerminalManager implements vscode.Disposable {
         hideFromUser: inlineLaunchPlan.hideFromUser,
         env: {
           CLI_HUB_TERM_ID: termId,
-          LORDOFAGENT_STATE_DIR: this.hubClient.getStateDir(),
+          LORDOFAGENT_STATE_DIR: pinnedStateDir,
           ...launchSpec.envOverrides,
           LORDOFAGENT_UI_AUTH_URL: null,
           LORDOFAGENT_UI_AUTH_TOKEN: null,
@@ -6668,9 +6799,9 @@ export class TerminalManager implements vscode.Disposable {
   private static readonly HANDOVER_FALLBACK_REOPEN_MS = 180_000;
 
   /**
-   * User rule (2026-12-19): when a delegated resume needs a thread that is open in the user's
-   * idle hub terminal, close the terminal, let the delegated turn run, then reopen it in the card
-   * window. Requests come from `hub task request-handover`; a session mid-turn is never closed.
+   * When a delegated resume needs a thread that is open in an idle hub terminal, close the
+   * terminal, let the delegated turn run, then reopen it in the card window. Requests come from
+   * `hub task request-handover`; a session mid-turn is never closed.
    */
   processHandovers(): Promise<void> {
     if (this.handoverInFlight || this.disposed) {
@@ -6891,7 +7022,7 @@ export class TerminalManager implements vscode.Disposable {
 }
 
 /**
- * Per-state-dir maintenance lease across VS Code windows (Audit §10.3).
+ * Per-state-dir maintenance lease across VS Code windows.
  * Returns true if this window acquired/renewed the lease for ttlMs; false if another
  * live window currently holds an unexpired lease.
  */

@@ -1,5 +1,5 @@
 /**
- * Shared revision-keyed StateSnapshotService for the Extension Host (Audit §4.1 & §15).
+ * Shared revision-keyed StateSnapshotService for the Extension Host.
  *
  * Ensures refreshAll, sidebar, monitor, notifications, handovers, attach flow,
  * and owner lookups consume ONE validated snapshot per state.json revision instead
@@ -89,7 +89,7 @@ export class StateSnapshotService {
   }
 
   /**
-   * Build and cache per-revision card/member/task/owner lookup maps once (Audit §4.3 & §15).
+   * Build and cache per-revision card/member/task/owner lookup maps once.
    */
   getDerivedIndexes(state?: HubState): StateDerivedIndexes {
     const snap = state ? null : this.getSharedSnapshot();

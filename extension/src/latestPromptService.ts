@@ -1,6 +1,6 @@
 /**
  * Asynchronous backward bounded-chunk latest-prompt reader with append cursor
- * and bounded concurrency (Audit §3).
+ * and bounded concurrency.
  *
  * Eliminates synchronous full-file fs.readFileSync stalls on the Extension Host
  * while preserving Claude sidechain/synthetic/active-branch filtering and

@@ -835,13 +835,14 @@ if ($isResume) {
 }
 
 $taskId = $null
+$taskAlreadyStarted = $false
 if ($presetTaskId) {
     $taskId = $presetTaskId
 } else {
     $briefArg = if ($PSCmdlet.ParameterSetName -eq 'File') { $resolvedTaskFile } else { Get-BriefCliArg -Text $promptBody }
     $regArgs = [System.Collections.Generic.List[string]]::new()
     $regArgs.Add('task')
-    $regArgs.Add('register')
+    $regArgs.Add('register-and-start')
     $regArgs.Add('--json')
     foreach ($sa in $stateDirArgs) { $regArgs.Add($sa) }
     foreach ($ca in $configDirArgs) { $regArgs.Add($ca) }
@@ -887,8 +888,26 @@ if ($presetTaskId) {
     $regArgs.Add($PID.ToString())
 
     $regRes = Invoke-HubCommand -PythonExe $pythonExe -HubPyPath $hubPath -HubArgs @($regArgs)
-    if ($regRes.Ok -and $regRes.Json -and $regRes.Json.task_id) {
+    if (-not $regRes.Ok -and $regRes.Stderr -and ($regRes.Stderr -match "invalid choice:\s*'register-and-start'")) {
+        $regArgs[1] = 'register'
+        $regRes = Invoke-HubCommand -PythonExe $pythonExe -HubPyPath $hubPath -HubArgs @($regArgs)
+        if ($regRes.Ok -and $regRes.Json -and $regRes.Json.task_id) {
+            $taskId = [string]$regRes.Json.task_id
+            if ($regRes.Json.task) {
+                if (-not $effectiveWrapperToken -and $regRes.Json.task.wrapper_token) {
+                    $effectiveWrapperToken = [string]$regRes.Json.task.wrapper_token
+                }
+                if (-not $effectiveExecGen -and $regRes.Json.task.execution_generation) {
+                    $effectiveExecGen = [string]$regRes.Json.task.execution_generation
+                }
+            }
+        } else {
+            $detail = if ($regRes.Stderr) { $regRes.Stderr.Trim() } elseif ($regRes.Stdout) { $regRes.Stdout.Trim() } else { "exit code $($regRes.ExitCode)" }
+            Emit-HubWarningOnce "hub task register failed ($detail); continuing fail-open."
+        }
+    } elseif ($regRes.Ok -and $regRes.Json -and $regRes.Json.ok -eq $true -and $regRes.Json.task_id) {
         $taskId = [string]$regRes.Json.task_id
+        $taskAlreadyStarted = $true
         if ($regRes.Json.task) {
             if (-not $effectiveWrapperToken -and $regRes.Json.task.wrapper_token) {
                 $effectiveWrapperToken = [string]$regRes.Json.task.wrapper_token
@@ -897,13 +916,32 @@ if ($presetTaskId) {
                 $effectiveExecGen = [string]$regRes.Json.task.execution_generation
             }
         }
+    } elseif ($regRes.Json -and $regRes.Json.stage -eq 'start') {
+        if ($regRes.Json.task_id) { $taskId = [string]$regRes.Json.task_id }
+        if ($regRes.Json.registered -and $regRes.Json.registered.task) {
+            if (-not $effectiveWrapperToken -and $regRes.Json.registered.task.wrapper_token) {
+                $effectiveWrapperToken = [string]$regRes.Json.registered.task.wrapper_token
+            }
+            if (-not $effectiveExecGen -and $regRes.Json.registered.task.execution_generation) {
+                $effectiveExecGen = [string]$regRes.Json.registered.task.execution_generation
+            }
+        }
+        $taskAlreadyStarted = $true
+        $startErr = if ($regRes.Json.error) { [string]$regRes.Json.error } else { $null }
+        $detail = if ($regRes.Json.message) { [string]$regRes.Json.message } elseif ($regRes.Stderr) { $regRes.Stderr.Trim() } else { "exit code $($regRes.ExitCode)" }
+        if ($startErr -in @('task_cancelled', 'writer_busy', 'stale_generation', 'pinned_account_mismatch', 'lifecycle_unauthorized')) {
+            [Console]::Error.WriteLine("[delegate-wrapper] aborting before provider launch: hub task start refused ($startErr): $detail")
+            if ($startErr -eq 'writer_busy') { exit 3 }
+            exit 2
+        }
+        Emit-HubWarningOnce "hub task start failed ($detail); continuing."
     } else {
         $detail = if ($regRes.Stderr) { $regRes.Stderr.Trim() } elseif ($regRes.Stdout) { $regRes.Stdout.Trim() } else { "exit code $($regRes.ExitCode)" }
         Emit-HubWarningOnce "hub task register failed ($detail); continuing fail-open."
     }
 }
 
-if ($taskId) {
+if ($taskId -and -not $taskAlreadyStarted) {
     $startArgs = [System.Collections.Generic.List[string]]::new()
     $startArgs.Add('task')
     $startArgs.Add('start')

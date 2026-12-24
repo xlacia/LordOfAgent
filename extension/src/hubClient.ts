@@ -446,6 +446,14 @@ export interface RegisterTerminalParams {
   wtTabTitle?: string;
 }
 
+export interface RegisterTerminalInCardParams extends RegisterTerminalParams {
+  assignCardId: string;
+}
+
+export type RegisterTerminalInCardResult = RegisterTerminalResult & {
+  card_assign?: CardAssignResult;
+};
+
 export interface CloseTerminalOptions {
   expectedShellPid?: number;
   expectedShellPidStartedAtMs?: number;
@@ -729,7 +737,7 @@ export function formatPythonRequirementHelp(
 }
 
 /**
- * Probe a Python interpreter candidate before loading core to verify >= 3.11 (R6).
+ * Probe a Python interpreter candidate before loading core to verify >= 3.11.
  */
 export function checkPythonCompatibility(
   pythonCandidate: string,
@@ -2562,6 +2570,7 @@ export class HubClient {
   private supportsShellPidStartedAt = true;
   private supportsCloseTerminalExpectedIdentity = true;
   private supportsConditionalRegisterTerminal = true;
+  private supportsRegisterTerminalInCard = true;
   private coreCapabilitiesNegotiated = false;
   private targetConfigGen = 0;
   private coreHubConfigGen = 0;
@@ -2705,6 +2714,7 @@ export class HubClient {
         this.supportsShellPidStartedAt = true;
         this.supportsCloseTerminalExpectedIdentity = true;
         this.supportsConditionalRegisterTerminal = true;
+        this.supportsRegisterTerminalInCard = true;
       }
     }
     if (options.cwd !== undefined) {
@@ -2735,6 +2745,10 @@ export class HubClient {
 
   getSupportsConditionalRegisterTerminal(): boolean {
     return this.supportsConditionalRegisterTerminal;
+  }
+
+  getSupportsRegisterTerminalInCard(): boolean {
+    return this.supportsRegisterTerminalInCard;
   }
 
   isCoreCapabilitiesNegotiated(): boolean {
@@ -3245,7 +3259,7 @@ export class HubClient {
     }
     args.push(...buildEvidenceArgs(params.evidenceFiles));
     const res = await this.execJson<PreviewResult>(args);
-    // Hydrate local rendered_text references from single wire copy inside snapshot (Audit §6)
+    // Hydrate local rendered_text references from the single wire copy inside snapshot
     if (res && res.ok && res.snapshot && typeof res.snapshot.rendered_text === "string") {
       if (typeof res.rendered_text !== "string") {
         (res as { rendered_text: string }).rendered_text = res.snapshot.rendered_text;
@@ -4023,6 +4037,285 @@ export class HubClient {
     }
   }
 
+  async registerTerminalInCard(
+    params: RegisterTerminalInCardParams
+  ): Promise<RegisterTerminalInCardResult> {
+    const cleanCardId = params.assignCardId.trim();
+    if (!cleanCardId) {
+      throw new Error("Invalid assignCardId in registerTerminalInCard");
+    }
+    const canIncludeStartedAt =
+      typeof params.shellPidStartedAtMs === "number" &&
+      Number.isFinite(params.shellPidStartedAtMs) &&
+      params.shellPidStartedAtMs >= 0 &&
+      Number.isSafeInteger(Math.trunc(params.shellPidStartedAtMs));
+    const hasExpectedCurrentShellPid =
+      typeof params.expectedCurrentShellPid === "number" &&
+      Number.isInteger(params.expectedCurrentShellPid);
+    if (
+      params.expectedCurrentShellPid !== undefined &&
+      !hasExpectedCurrentShellPid
+    ) {
+      throw new Error(
+        "Invalid expectedCurrentShellPid in registerTerminalInCard"
+      );
+    }
+    const hasExpectedCurrentStartedAt =
+      typeof params.expectedCurrentShellPidStartedAtMs === "number" &&
+      Number.isFinite(params.expectedCurrentShellPidStartedAtMs) &&
+      params.expectedCurrentShellPidStartedAtMs >= 0 &&
+      Number.isSafeInteger(
+        Math.trunc(params.expectedCurrentShellPidStartedAtMs)
+      );
+    if (
+      params.expectedCurrentShellPidStartedAtMs !== undefined &&
+      !hasExpectedCurrentStartedAt
+    ) {
+      throw new Error(
+        "Invalid expectedCurrentShellPidStartedAtMs in registerTerminalInCard"
+      );
+    }
+    const hasCasGuard = Boolean(
+      params.onlyIfAbsent ||
+        params.requireExistingOpen ||
+        params.expectedCurrentShellPid !== undefined ||
+        params.allowEmptyCurrentShellPid ||
+        params.expectEmptyCurrentShellPidStartedAt ||
+        hasExpectedCurrentStartedAt
+    );
+
+    if (
+      params.expectedTargetConfig &&
+      !this.matchesTargetConfig(params.expectedTargetConfig)
+    ) {
+      throw new Error(
+        "Aborted register-terminal because HubClient target configuration changed"
+      );
+    }
+
+    const myTargetGen = params.expectedTargetConfig
+      ? params.expectedTargetConfig.targetConfigGen
+      : this.targetConfigGen;
+    const myCoreGen = params.expectedTargetConfig
+      ? params.expectedTargetConfig.coreHubConfigGen
+      : this.coreHubConfigGen;
+    const myCapGen = this.capabilityUpdateGen;
+    const pinned = params.expectedTargetConfig
+      ? {
+          pythonPath: params.expectedTargetConfig.pythonPath,
+          coreHubPath: params.expectedTargetConfig.coreHubPath,
+          stateDir: params.expectedTargetConfig.stateDir,
+          cwd: params.expectedTargetConfig.cwd,
+        }
+      : {
+          pythonPath: this.pythonPath,
+          coreHubPath: this.coreHubPath,
+          stateDir: this.stateDir,
+          cwd: this.cwd,
+        };
+
+    const configStillMatches = (): boolean =>
+      myTargetGen === this.targetConfigGen &&
+      pinned.stateDir === this.stateDir &&
+      pinned.coreHubPath === this.coreHubPath &&
+      pinned.pythonPath === this.pythonPath;
+
+    const fallbackTwoCalls = async (): Promise<RegisterTerminalInCardResult> => {
+      if (!configStillMatches()) {
+        throw new Error(
+          "Aborted legacy register-terminal-in-card fallback retry after HubClient configuration changed"
+        );
+      }
+      const { assignCardId: _ignored, ...regOnly } = params;
+      const regRes = await this.registerTerminal(regOnly);
+      if (
+        !regRes.ok ||
+        regRes.skipped_ownership_mismatch ||
+        regRes.skipped_legacy_unsafe_sync
+      ) {
+        return regRes;
+      }
+      if (!configStillMatches()) {
+        throw new Error(
+          "Aborted legacy card-add after HubClient configuration changed"
+        );
+      }
+      try {
+        const cardAssign = await this.execJson<CardAssignResult>(
+          ["card", "add", "--card", cleanCardId, "--member", `term:${params.termId}`],
+          undefined,
+          pinned
+        );
+        return { ...regRes, card_assign: cardAssign };
+      } catch (cardErr) {
+        const msg =
+          cardErr instanceof Error ? cardErr.message : String(cardErr);
+        return {
+          ...regRes,
+          card_assign: {
+            ok: false,
+            error: "card_add_failed",
+            message: msg,
+          },
+        };
+      }
+    };
+
+    if (hasCasGuard && !this.supportsConditionalRegisterTerminal) {
+      return this.buildLegacyUnsafeSyncSkip(params.termId);
+    }
+
+    if (!this.supportsRegisterTerminalInCard) {
+      return fallbackTwoCalls();
+    }
+
+    const buildArgs = (includeStartedAt: boolean): string[] => {
+      const args = [
+        "bind",
+        "register-terminal-in-card",
+        "--term-id",
+        params.termId,
+        "--card",
+        cleanCardId,
+      ];
+      if (params.cli) {
+        args.push("--cli", params.cli);
+      }
+      if (params.label) {
+        args.push(`--label=${params.label}`);
+      }
+      args.push(
+        params.createdByHub === false ? "--self-opened" : "--created-by-hub"
+      );
+      if (params.shellPid !== undefined) {
+        args.push("--shell-pid", String(params.shellPid));
+      }
+      if (includeStartedAt && canIncludeStartedAt) {
+        args.push(
+          "--shell-pid-started-at-ms",
+          String(Math.trunc(params.shellPidStartedAtMs!))
+        );
+      }
+      if (params.cliPid !== undefined) {
+        args.push("--cli-pid", String(params.cliPid));
+      }
+      if (params.expectedSessionKey) {
+        args.push("--expected-session-key", params.expectedSessionKey);
+      }
+      if (params.onlyIfAbsent) {
+        args.push("--only-if-absent");
+      }
+      if (params.requireExistingOpen) {
+        args.push("--require-existing-open");
+      }
+      if (hasExpectedCurrentShellPid) {
+        args.push(
+          "--expected-current-shell-pid",
+          String(params.expectedCurrentShellPid)
+        );
+      }
+      if (params.allowEmptyCurrentShellPid) {
+        args.push("--allow-empty-current-shell-pid");
+      }
+      if (params.expectEmptyCurrentShellPidStartedAt) {
+        args.push("--expect-empty-current-shell-pid-started-at");
+      }
+      if (hasExpectedCurrentStartedAt) {
+        args.push(
+          "--expected-current-shell-pid-started-at-ms",
+          String(Math.trunc(params.expectedCurrentShellPidStartedAtMs!))
+        );
+      }
+      if (params.backend) {
+        args.push("--backend", params.backend);
+      }
+      if (params.launchId) {
+        args.push(`--launch-id=${params.launchId}`);
+      }
+      if (
+        typeof params.wrapperPid === "number" &&
+        Number.isInteger(params.wrapperPid) &&
+        params.wrapperPid > 0
+      ) {
+        args.push("--wrapper-pid", String(params.wrapperPid));
+      }
+      if (
+        typeof params.wrapperStartedAtMs === "number" &&
+        Number.isFinite(params.wrapperStartedAtMs) &&
+        params.wrapperStartedAtMs >= 0
+      ) {
+        args.push(
+          "--wrapper-started-at-ms",
+          String(Math.trunc(params.wrapperStartedAtMs))
+        );
+      }
+      if (
+        typeof params.cliPidStartedAtMs === "number" &&
+        Number.isFinite(params.cliPidStartedAtMs) &&
+        params.cliPidStartedAtMs >= 0
+      ) {
+        args.push(
+          "--cli-pid-started-at-ms",
+          String(Math.trunc(params.cliPidStartedAtMs))
+        );
+      }
+      if (params.wtWindowName) {
+        args.push(`--wt-window-name=${params.wtWindowName}`);
+      }
+      if (params.wtTabTitle) {
+        args.push(`--wt-tab-title=${params.wtTabTitle}`);
+      }
+      return args;
+    };
+
+    const sendStartedAt = canIncludeStartedAt && this.supportsShellPidStartedAt;
+    try {
+      return await this.execJson<RegisterTerminalInCardResult>(
+        buildArgs(sendStartedAt),
+        undefined,
+        pinned
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const isUnknownSubcmd =
+        msg.includes("invalid choice") &&
+        msg.includes("register-terminal-in-card");
+      const isUnrecognized = msg.includes("unrecognized arguments");
+      const isStartedAtErr =
+        sendStartedAt &&
+        isUnrecognized &&
+        /(?:^|[\s:])--shell-pid-started-at-ms(?:\s|$|,)/.test(msg);
+      if (!isUnknownSubcmd && !isStartedAtErr) {
+        throw err;
+      }
+      if (
+        myCoreGen === this.coreHubConfigGen &&
+        myCapGen === this.capabilityUpdateGen &&
+        pinned.coreHubPath === this.coreHubPath
+      ) {
+        if (isUnknownSubcmd) {
+          this.supportsRegisterTerminalInCard = false;
+        }
+        if (isStartedAtErr) {
+          this.supportsShellPidStartedAt = false;
+        }
+      }
+      if (!configStillMatches()) {
+        throw new Error(
+          "Aborted legacy register-terminal-in-card fallback retry after HubClient configuration changed"
+        );
+      }
+      if (isUnknownSubcmd) {
+        return fallbackTwoCalls();
+      }
+      return this.execJson<RegisterTerminalInCardResult>(
+        buildArgs(false),
+        undefined,
+        pinned
+      );
+    }
+  }
+
   markReopenFailed(
     sessionKey: string,
     termId?: string,
@@ -4483,6 +4776,7 @@ export class HubClient {
         this.supportsShellPidStartedAt = supportsV2Identity;
         this.supportsCloseTerminalExpectedIdentity = supportsV2Identity;
         this.supportsConditionalRegisterTerminal = supportsV2Identity;
+        this.supportsRegisterTerminalInCard = supportsV2Identity;
         this.coreCapabilitiesNegotiated = true;
         this.capabilityUpdateGen += 1;
       }
@@ -6149,6 +6443,7 @@ export class HubClient {
       "runtime",
       "data",
       "roundtables",
+      "config",
     ];
     const reqSet = new Set(items);
     const ordered = order.filter((c) => reqSet.has(c));
@@ -6235,7 +6530,7 @@ export class HubClient {
     );
   }
 
-  // ---- Roundtable (V93-A) ----
+  // ---- Roundtable ----
 
   async roundtableList(opts?: {
     status?: string;

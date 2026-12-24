@@ -10,19 +10,6 @@ from pathlib import Path
 import time
 from typing import Any
 
-from .budget import (
-    format_over_budget_message,
-    measure_text,
-    over_budget_options,
-)
-from .cards import (
-    _CardRefusal,
-    _assign_member_in_state,
-    remove_card_term_member_in_state,
-    upgrade_card_term_member_in_state,
-)
-from .ledger import collect_in_flight_source_turns
-from .packer import render_batch
 from .schema import (
     BINDING_STATES,
     LIVE_WRITER_TASK_STATUSES,
@@ -36,17 +23,17 @@ from .schema import (
     validate_terminal_backend,
 )
 from .state import StateStore
-from .titles import (
-    apply_title_refresh_in_state,
-    is_generic_label,
-    plan_title_refresh,
-    refresh_session_titles,
-    resolve_effective_title,
-    resolve_linked_task_title,
-)
-from .transcripts import read_transcript, transcript_tail_is_turn_complete
 
 VALID_BINDING_SOURCES: tuple[str, ...] = ("hub_env", "auto_pid", "manual")
+
+
+def transcript_tail_is_turn_complete(
+    cli: str, transcript_path: str | Path | None
+) -> bool:
+    """Lazy proxy to transcripts.transcript_tail_is_turn_complete without eager import."""
+    from .transcripts import transcript_tail_is_turn_complete as _impl
+
+    return _impl(cli, transcript_path)
 
 
 class _BindRefusal(Exception):
@@ -73,7 +60,7 @@ class _RegisterOwnershipMismatch(Exception):
         self.result = result
 
 
-def register_terminal(
+def _register_terminal_impl(
     store: StateStore,
     *,
     term_id: str,
@@ -102,8 +89,14 @@ def register_terminal(
     iterm_session_id: str | None = None,
     pid: int | None = None,
     process_started_at: int | str | None = None,
+    assign_card_id: str | None = None,
 ) -> dict[str, Any]:
-    """Register or update a VS Code, Windows Terminal, or iTerm2 terminal record."""
+    """Register or update a terminal record, optionally assigning term:<id> to a card in one transaction."""
+    clean_assign_card: str | None = None
+    if assign_card_id is not None:
+        if not isinstance(assign_card_id, str) or not assign_card_id.strip():
+            raise ValueError("card_id must not be empty")
+        clean_assign_card = assign_card_id.strip()
     clean_id = term_id.strip()
     if not clean_id:
         raise ValueError("term_id must not be empty")
@@ -460,13 +453,27 @@ def register_terminal(
                 term["shell_pid_started_at_ms"] = eff_shell_started
             _apply_optional_runtime_fields(term)
             terminals[clean_id] = term
-        return {
+        reg_result: dict[str, Any] = {
             "ok": True,
             "already_pending": False,
             "updated": True,
             "term_id": clean_id,
             "terminal": copy.deepcopy(term),
         }
+        if clean_assign_card is not None:
+            from .cards import _CardRefusal, _assign_member_in_state
+
+            try:
+                card_res = _assign_member_in_state(
+                    state,
+                    card_id=clean_assign_card,
+                    member_key=make_term_target_key(clean_id),
+                )
+            except _CardRefusal as exc:
+                # Keep the registered terminal committed; report card refusal to caller.
+                card_res = exc.payload
+            reg_result["card_assign"] = card_res
+        return reg_result
 
     try:
         return store.mutate(_op)
@@ -474,6 +481,138 @@ def register_terminal(
         return refusal.payload
     except _RegisterOwnershipMismatch as skip:
         return skip.result
+
+
+def register_terminal(
+    store: StateStore,
+    *,
+    term_id: str,
+    cli: str | None = None,
+    label: str | None = None,
+    created_by_hub: bool = True,
+    shell_pid: int | None = None,
+    shell_pid_started_at_ms: int | None = None,
+    cli_pid: int | None = None,
+    expected_session_key: str | None = None,
+    only_if_absent: bool = False,
+    require_existing_open: bool = False,
+    expected_current_shell_pid: int | None = None,
+    allow_empty_current_shell_pid: bool = False,
+    expect_empty_current_shell_pid_started_at: bool = False,
+    expected_current_shell_pid_started_at_ms: int | None = None,
+    backend: str | None = None,
+    launch_id: str | None = None,
+    wrapper_pid: int | None = None,
+    wrapper_started_at_ms: int | None = None,
+    cli_pid_started_at_ms: int | None = None,
+    wt_window_name: str | None = None,
+    wt_tab_title: str | None = None,
+    card_id: str | None = None,
+    window_id_hint: str | None = None,
+    iterm_session_id: str | None = None,
+    pid: int | None = None,
+    process_started_at: int | str | None = None,
+) -> dict[str, Any]:
+    """Register or update a VS Code, Windows Terminal, or iTerm2 terminal record."""
+    return _register_terminal_impl(
+        store,
+        term_id=term_id,
+        cli=cli,
+        label=label,
+        created_by_hub=created_by_hub,
+        shell_pid=shell_pid,
+        shell_pid_started_at_ms=shell_pid_started_at_ms,
+        cli_pid=cli_pid,
+        expected_session_key=expected_session_key,
+        only_if_absent=only_if_absent,
+        require_existing_open=require_existing_open,
+        expected_current_shell_pid=expected_current_shell_pid,
+        allow_empty_current_shell_pid=allow_empty_current_shell_pid,
+        expect_empty_current_shell_pid_started_at=expect_empty_current_shell_pid_started_at,
+        expected_current_shell_pid_started_at_ms=expected_current_shell_pid_started_at_ms,
+        backend=backend,
+        launch_id=launch_id,
+        wrapper_pid=wrapper_pid,
+        wrapper_started_at_ms=wrapper_started_at_ms,
+        cli_pid_started_at_ms=cli_pid_started_at_ms,
+        wt_window_name=wt_window_name,
+        wt_tab_title=wt_tab_title,
+        card_id=card_id,
+        window_id_hint=window_id_hint,
+        iterm_session_id=iterm_session_id,
+        pid=pid,
+        process_started_at=process_started_at,
+    )
+
+
+def register_terminal_in_card(
+    store: StateStore,
+    *,
+    assign_card_id: str,
+    term_id: str,
+    cli: str | None = None,
+    label: str | None = None,
+    created_by_hub: bool = True,
+    shell_pid: int | None = None,
+    shell_pid_started_at_ms: int | None = None,
+    cli_pid: int | None = None,
+    expected_session_key: str | None = None,
+    only_if_absent: bool = False,
+    require_existing_open: bool = False,
+    expected_current_shell_pid: int | None = None,
+    allow_empty_current_shell_pid: bool = False,
+    expect_empty_current_shell_pid_started_at: bool = False,
+    expected_current_shell_pid_started_at_ms: int | None = None,
+    backend: str | None = None,
+    launch_id: str | None = None,
+    wrapper_pid: int | None = None,
+    wrapper_started_at_ms: int | None = None,
+    cli_pid_started_at_ms: int | None = None,
+    wt_window_name: str | None = None,
+    wt_tab_title: str | None = None,
+    card_id: str | None = None,
+    window_id_hint: str | None = None,
+    iterm_session_id: str | None = None,
+    pid: int | None = None,
+    process_started_at: int | str | None = None,
+) -> dict[str, Any]:
+    """Register a terminal and add term:<term_id> to assign_card_id in one transaction.
+
+    If assign_card_id is missing or refuses the member, the terminal stays registered and
+    the card refusal is returned under result['card_assign'].
+    """
+    if not isinstance(assign_card_id, str) or not assign_card_id.strip():
+        raise ValueError("card_id must not be empty")
+    return _register_terminal_impl(
+        store,
+        term_id=term_id,
+        cli=cli,
+        label=label,
+        created_by_hub=created_by_hub,
+        shell_pid=shell_pid,
+        shell_pid_started_at_ms=shell_pid_started_at_ms,
+        cli_pid=cli_pid,
+        expected_session_key=expected_session_key,
+        only_if_absent=only_if_absent,
+        require_existing_open=require_existing_open,
+        expected_current_shell_pid=expected_current_shell_pid,
+        allow_empty_current_shell_pid=allow_empty_current_shell_pid,
+        expect_empty_current_shell_pid_started_at=expect_empty_current_shell_pid_started_at,
+        expected_current_shell_pid_started_at_ms=expected_current_shell_pid_started_at_ms,
+        backend=backend,
+        launch_id=launch_id,
+        wrapper_pid=wrapper_pid,
+        wrapper_started_at_ms=wrapper_started_at_ms,
+        cli_pid_started_at_ms=cli_pid_started_at_ms,
+        wt_window_name=wt_window_name,
+        wt_tab_title=wt_tab_title,
+        card_id=card_id,
+        window_id_hint=window_id_hint,
+        iterm_session_id=iterm_session_id,
+        pid=pid,
+        process_started_at=process_started_at,
+        assign_card_id=assign_card_id.strip(),
+    )
 
 
 def upsert_session_in_state(
@@ -548,6 +687,8 @@ def upsert_session_in_state(
         sessions[session_key] = sess
 
     if label is not None:
+        from .titles import is_generic_label
+
         has_user_pin = (
             isinstance(sess.get("user_label"), str) and bool(sess["user_label"].strip())
         )
@@ -729,8 +870,12 @@ def import_session(
                 ),
             }
         try:
+            from .transcripts import read_transcript
+
             detected_turns = len(read_transcript(clean_cli, tpath_obj))
         except Exception as exc:
+            if getattr(exc, "_is_loa_containment_error", False) or type(exc).__name__ == "_CoreContainmentError":
+                raise
             return {
                 "ok": False,
                 "error": "transcript_parse_failed",
@@ -814,6 +959,8 @@ def import_session(
 
         assigned_card_id: str | None = None
         if clean_card is not None:
+            from .cards import _CardRefusal, _assign_member_in_state
+
             try:
                 assign_res = _assign_member_in_state(
                     state, card_id=clean_card, member_key=session_key
@@ -842,12 +989,15 @@ def import_session(
         return refusal.payload
 
     try:
+        from .titles import refresh_session_titles
+
         refresh_session_titles(store, session_keys=[session_key], force=True)
         latest = store.load().get("sessions", {}).get(session_key)
         if isinstance(latest, dict):
             res["session"] = copy.deepcopy(latest)
-    except Exception:
-        pass
+    except Exception as exc:
+        if getattr(exc, "_is_loa_containment_error", False) or type(exc).__name__ == "_CoreContainmentError":
+            raise
     return res
 
 
@@ -908,6 +1058,8 @@ def set_session_user_label(
 
     planned_entry = None
     if clean_label is None:
+        from .titles import plan_title_refresh
+
         snap = store.load(fail_open=True)
         pre_sess = snap.get("sessions", {}).get(clean_skey)
         if isinstance(pre_sess, dict) and not (
@@ -948,6 +1100,8 @@ def set_session_user_label(
                 sess["first_prompt_title"] = planned_entry.first_prompt_title
                 sess["title_source_mtimes"] = dict(planned_entry.source_mtimes)
             prev_existing = sess.get("label") if sess.get("label") != old_user else None
+            from .titles import resolve_effective_title, resolve_linked_task_title
+
             resolved, resolved_source = resolve_effective_title(
                 cli=str(sess.get("cli") or ""),
                 user_label=None,
@@ -1030,11 +1184,12 @@ def reconcile_running_session_from_transcript_in_state(
         if transcript_path is not None and str(transcript_path).strip()
         else sess.get("transcript_path")
     )
-    done = (
-        bool(tail_turn_complete)
-        if tail_turn_complete is not None
-        else transcript_tail_is_turn_complete(str(sess.get("cli") or ""), eff_tpath)
-    )
+    if tail_turn_complete is not None:
+        done = bool(tail_turn_complete)
+    elif eff_tpath and str(eff_tpath).strip():
+        done = transcript_tail_is_turn_complete(str(sess.get("cli") or ""), eff_tpath)
+    else:
+        done = False
     if not done:
         return False
     ts = now or utc_now_iso()
@@ -1153,6 +1308,14 @@ def bind_session_in_state(
                     "existing_batch_id": existing.get("batch_id"),
                     "existing_target_term_id": existing_tid,
                 }
+
+        from .budget import (
+            format_over_budget_message,
+            measure_text,
+            over_budget_options,
+        )
+        from .ledger import collect_in_flight_source_turns
+        from .packer import render_batch
 
         pre_items = list(pre_batch["items"])
         for idx, it in enumerate(pre_items):
@@ -1300,13 +1463,17 @@ def bind_session_in_state(
     if sess.get("status") == "closed":
         sess["status"] = "idle"
     if (
-        is_generic_label(sess.get("label"), session_id=sess.get("session_id"))
-        and sess.get("title_source") not in ("user", "native", "first_prompt", "task")
+        sess.get("title_source") not in ("user", "native", "first_prompt", "task")
         and not (isinstance(sess.get("user_label"), str) and sess["user_label"].strip())
         and term.get("label")
-        and not is_generic_label(term.get("label"), session_id=sess.get("session_id"))
     ):
-        sess["label"] = term["label"]
+        from .titles import is_generic_label
+
+        if (
+            is_generic_label(sess.get("label"), session_id=sess.get("session_id"))
+            and not is_generic_label(term.get("label"), session_id=sess.get("session_id"))
+        ):
+            sess["label"] = term["label"]
     if reconcile_status_from_transcript and sess.get("status") == "running":
         reconcile_running_session_from_transcript_in_state(
             sess,
@@ -1315,9 +1482,12 @@ def bind_session_in_state(
         )
     sess["updated_at"] = ts
 
-    upgrade_card_term_member_in_state(
-        state, term_id=clean_tid, session_key=session_key, now=ts
-    )
+    if state.get("cards"):
+        from .cards import upgrade_card_term_member_in_state
+
+        upgrade_card_term_member_in_state(
+            state, term_id=clean_tid, session_key=session_key, now=ts
+        )
 
     migrated_batch_id: str | None = None
     if migrate_pre_staged and migration_plan is not None:
@@ -1443,9 +1613,12 @@ def bind_session(
         pre_sess = pre_state.get("sessions", {}).get(session_key)
         if isinstance(pre_sess, dict) and pre_sess.get("status") == "running":
             pre_tpath = pre_sess.get("transcript_path")
-            pre_tail_complete = transcript_tail_is_turn_complete(
-                str(pre_sess.get("cli") or ""), pre_tpath
-            )
+            if pre_tpath and str(pre_tpath).strip():
+                pre_tail_complete = transcript_tail_is_turn_complete(
+                    str(pre_sess.get("cli") or ""), pre_tpath
+                )
+            else:
+                pre_tail_complete = False
 
     def _op(state: dict[str, Any]) -> dict[str, Any]:
         tail_complete: bool | None = None
@@ -1762,7 +1935,10 @@ def close_terminal(
                     exp_sess["reopen_term_id"] = None
                 exp_sess["updated_at"] = now
         elif skey is None and term.get("binding_state") != "pending_reopen":
-            remove_card_term_member_in_state(state, term_id=clean_tid, now=now)
+            if state.get("cards"):
+                from .cards import remove_card_term_member_in_state
+
+                remove_card_term_member_in_state(state, term_id=clean_tid, now=now)
 
         return {
             "ok": True,
@@ -2061,9 +2237,12 @@ def confirm_reopen_in_state(
         )
     sess["updated_at"] = ts
 
-    upgrade_card_term_member_in_state(
-        state, term_id=clean_tid, session_key=session_key, now=ts
-    )
+    if state.get("cards"):
+        from .cards import upgrade_card_term_member_in_state
+
+        upgrade_card_term_member_in_state(
+            state, term_id=clean_tid, session_key=session_key, now=ts
+        )
 
     migrated_batch_id: str | None = None
     batch = state.get("batches", {}).get(session_key)
@@ -2541,11 +2720,12 @@ def reap_dead_terminals(
                 continue
             tpath = sess.get("transcript_path")
             cli = str(sess.get("cli") or "")
-            if tpath and str(tpath).strip() and transcript_tail_is_turn_complete(cli, tpath):
-                stale_to_reconcile.append(
-                    (skey, int(sess.get("status_seq") or 0), tpath, raw_last_ev, "idle")
-                )
-                continue
+            if tpath and str(tpath).strip():
+                if transcript_tail_is_turn_complete(cli, tpath):
+                    stale_to_reconcile.append(
+                        (skey, int(sess.get("status_seq") or 0), tpath, raw_last_ev, "idle")
+                    )
+                    continue
 
             # S2: Reconcile stale cardless / dead-process sessions stuck in 'running'
             # (e.g., turn_count=0 with no live terminal, no live pending_reopen terminal,
@@ -2597,7 +2777,11 @@ def reap_dead_terminals(
                 needs_b1_migration = True
                 break
 
-    title_plan = plan_title_refresh(state, state_dir=store.state_dir) if refresh_titles else None
+    title_plan = None
+    if refresh_titles:
+        from .titles import plan_title_refresh
+
+        title_plan = plan_title_refresh(state, state_dir=store.state_dir)
     has_title_updates = bool(title_plan is not None and title_plan.has_updates)
 
     reconciled_sessions: list[str] = []
@@ -2647,6 +2831,8 @@ def reap_dead_terminals(
 
             committed_titles: list[dict[str, Any]] = []
             if title_plan is not None and title_plan.has_updates:
+                from .titles import apply_title_refresh_in_state
+
                 committed_titles = apply_title_refresh_in_state(
                     cur_state, title_plan, now=ts
                 )

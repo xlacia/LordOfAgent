@@ -3691,7 +3691,7 @@ export class MonitorPanelManager
       collapsedTaskIds,
       collapsedNodeKeys,
       locateTaskId,
-      // P2: trim redundant 1,000-row finishedRows duplicate from webview wire payload
+      // Trim redundant finishedRows duplicate from the webview wire payload
       finishedRows: [],
       pulseTaskIds,
       timelineWindowHours: this.timelineWindowHours,
@@ -3733,7 +3733,7 @@ export class MonitorPanelManager
     state: HubState,
     unreadTaskIds: readonly string[]
   ): string {
-    // Section 17.2: exclude global state.updated_at; key strictly on fields that affect ownership/tree structure.
+    // Exclude global state.updated_at; key strictly on fields that affect ownership/tree structure.
     let hash = 2166136261;
     const feed = (s: string): void => {
       for (let i = 0; i < s.length; i++) {
@@ -3980,7 +3980,7 @@ export class MonitorPanelManager
         });
         taskLastWriteMsById.set(task.task_id, mtimeMs);
       } else {
-        // Section 17.6: reuse cached per-path metadata across elapsed ticks & refresh asynchronously.
+        // Reuse cached per-path metadata across elapsed ticks & refresh asynchronously.
         let latest: number | null = null;
         for (const p of paths) {
           const k = path.resolve(p).toLowerCase();
@@ -4330,7 +4330,7 @@ export class MonitorPanelManager
   }
 
   /**
-   * P1 + Section 17.2/17.6: Lightweight elapsed-only refresh path.
+   * Lightweight elapsed-only refresh path.
    * Reads snapshot & hashes keys once; passes them directly to full refresh if anything structural/presentation changed.
    * When unchanged, reuses cachedOwnership and persistent async mtime cache, posting a compact { type: "elapsed" } update.
    */
@@ -4449,7 +4449,7 @@ export class MonitorPanelManager
     if (!this.rosterLoaded) {
       this.ensureRosterLoaded(false);
     }
-    // P1: defer rendering while monitor panel is closed or hidden (single catch-up on reveal; lazy on diagnostic getters)
+    // Defer rendering while monitor panel is closed or hidden (single catch-up on reveal; lazy on diagnostic getters)
     if (!this.panel || this.panel.visible === false) {
       this.refreshDeferred = true;
       return;
@@ -7284,7 +7284,7 @@ body.compact {
 .compact .attention-list { margin: 6px 0 14px; }
 .compact .attention-jump { min-height: 44px; padding-block: 4px; }
 
-/* W4 Quota Header */
+/* Quota Header */
 .quota {
   margin-bottom: 12px;
   padding-bottom: 6px;
@@ -7421,7 +7421,7 @@ body.compact {
   margin: 2px 0;
 }
 
-/* W3 Timeline Section */
+/* Timeline Section */
 .timeline-section {
   margin-bottom: 16px;
   min-width: 0;
@@ -8163,7 +8163,7 @@ body.compact {
   font-variant-numeric: tabular-nums;
 }
 
-/* W4 Tree Row Cost & Rollup */
+/* Tree Row Cost & Rollup */
 .money-key {
   font-size: 11px;
   font-weight: 400;
@@ -11160,7 +11160,7 @@ body.compact {
         'aria-label',
         '定位 ' + row.title + ' 第 ' + (seg.roundIndex || 1) + ' 轮 ' + seg.statusLabel
       );
-      // T1: NEVER set native title on .tl-bar (custom #timelineTip is the sole tooltip)
+      // Never set native title on .tl-bar (custom #timelineTip is the sole tooltip)
       if (btnEl.hasAttribute('title')) btnEl.removeAttribute('title');
 
       if (isGraphicStyle) {
@@ -11168,7 +11168,7 @@ body.compact {
         btnEl.__lastSvgSig = '';
       } else {
         const unreadHtml = seg.isUnread ? '<i class="unread" aria-label="未读"></i>' : '';
-        // T1: NEVER set native title on .tl-stall-marker inside .tl-bar
+        // Never set native title on .tl-stall-marker inside .tl-bar
         const stallHtml = seg.suspectedStall
           ? '<span class="tl-stall-marker" aria-label="疑似停滞">' + svgHtml('stall') + unreadHtml + '</span>'
           : '';
@@ -12076,7 +12076,7 @@ body.compact {
       }
     }
 
-    // 2. Active count & W2 unified card tree
+    // 2. Active count & unified card tree
     const runCountEl = $('runningCount');
     if (runCountEl && runCountEl.textContent !== String(payload.runningCount || 0)) {
       runCountEl.textContent = String(payload.runningCount || 0);

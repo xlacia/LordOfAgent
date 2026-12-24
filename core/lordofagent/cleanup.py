@@ -6,10 +6,14 @@ previously recorded CLI homes:
 - statusline (statusline-install.json per-path records)
 - skills (skills-install.json unmodified owned templates)
 - runtime (strictly verified manifest files + explicitly generated shims under runtime_dir)
-- data (strictly ownership-validated LoA config/backup/state/inbox/usage files only;
-        explicitly excludes state/roundtables/, tasks/, sibling backups/, and unknown files)
+- data (strictly ownership-validated LoA cache/manifest/state/inbox/usage files only;
+        explicitly excludes user config files profile.json/roster.json/policy.json/pricing.json
+        and config/.backups/, state/roundtables/, tasks/, sibling backups/, and unknown files)
 - roundtables (separately previewed, ownership-validated purge for closed state/roundtables/<rt_id>/
                archives; active roundtables and unknown/modified files are preserved)
+- config (separately previewed, opt-in removal of user settings profile.json, roster.json,
+          policy.json, pricing.json and their timestamped backups under config/.backups/;
+          never included in "all" or default selections)
 
 Also callable standalone via a PowerShell command invoking the validated Python >= 3.11
 executable and resolved hub.py after the VS Code extension has already been uninstalled.
@@ -25,7 +29,13 @@ from pathlib import Path
 import re
 import struct
 import sys
+import time
 from typing import Any, Callable, Mapping, Sequence
+
+if os.name == "nt":
+    import ctypes
+else:  # pragma: no cover - POSIX
+    ctypes = None  # type: ignore[assignment]
 
 from .config import (
     CONFIG_BACKUPS_DIRNAME,
@@ -101,10 +111,12 @@ CLEANUP_CATEGORIES: tuple[str, ...] = (
     "runtime",
     "data",
     "roundtables",
+    "config",
 )
 
-# "all" expands the five standard uninstall categories; "roundtables" stays explicitly opt-in
-# and separately previewed so deliberate roundtable archives are never deleted implicitly.
+# "all" expands the five standard uninstall categories; "roundtables" and "config" stay
+# explicitly opt-in and separately previewed so user settings and roundtable archives are
+# never deleted implicitly.
 _CLEANUP_ALL_CATEGORIES: tuple[str, ...] = (
     "hooks",
     "statusline",
@@ -117,9 +129,10 @@ _TERMINAL_ROUNDTABLE_STATUSES: frozenset[str] = frozenset({"finished", "stopped"
 _FILE_ATTRIBUTE_REPARSE_POINT = 0x400
 
 _CONFIG_BACKUP_STAMP_RE = re.compile(r"^\d{8}T\d{6}\d{6}Z$")
-_CONFIG_BACKUP_FILES: frozenset[str] = frozenset(
+_USER_CONFIG_FILES: frozenset[str] = frozenset(
     {PROFILE_FILENAME, ROSTER_FILENAME, POLICY_FILENAME, PRICING_FILENAME}
 )
+_CONFIG_BACKUP_FILES: frozenset[str] = _USER_CONFIG_FILES
 _CONFIG_LOCK_FILES: frozenset[str] = frozenset(
     {
         CONFIG_LOCK_FILENAME,
@@ -767,6 +780,7 @@ def _is_valid_config_json(fname: str, obj: Any) -> bool:
             obj.get("schemaVersion") is not None
             or "providers" in obj
             or "currency" in obj
+            or "relativeWeights" in obj
         )
     if fname == LITELLM_PRICING_CACHE_FILENAME:
         return bool(
@@ -942,41 +956,35 @@ def _is_valid_claude_rate_jsonl(raw: bytes) -> bool:
     return not saw_line
 
 
-def _collect_owned_data_files(
+def _collect_owned_config_files(
     cfg_dir: Path,
-    state_dir: Path,
-) -> tuple[list[tuple[Path, str]], list[Path], list[Path], list[Path]]:
-    """Return (owned_files_with_sha, unowned_entries, excluded_entries, owned_dirs_bottom_up).
+) -> tuple[list[tuple[Path, str]], list[Path], list[Path]]:
+    """Return (owned_files_with_sha, unowned_entries, owned_dirs_bottom_up) for user settings.
 
-    Strictly validates file names AND content/schema ownership. Never deletes arbitrary JSON/lock/tmp
-    files, arbitrary .backups/ files, sibling tasks/backups, or state/roundtables/.
+    Targets strictly profile.json, roster.json, policy.json, pricing.json and their
+    timestamped backups under config/.backups/<timestamp>/.
     """
     owned: list[tuple[Path, str]] = []
     unowned: list[Path] = []
-    excluded: list[Path] = []
     owned_dirs: list[Path] = []
 
     if cfg_dir.is_dir() and _find_reparse_in_path_or_ancestors(cfg_dir) is None:
         owned_dirs.append(cfg_dir)
         for child in sorted(cfg_dir.iterdir(), key=lambda p: p.name.lower()):
-            if _is_reparse_or_symlink(child):
-                unowned.append(child)
-                continue
             name = child.name
-            if child.is_file():
-                if name in _CONFIG_LOCK_FILES:
-                    ok_lk, sha = _is_small_lock_file(child)
-                    if ok_lk and sha is not None:
-                        owned.append((child, sha))
-                    else:
-                        unowned.append(child)
+            if name in _USER_CONFIG_FILES:
+                if _is_reparse_or_symlink(child) or not child.is_file():
+                    unowned.append(child)
+                    continue
+                obj, _, sha = _read_regular_json(child)
+                if sha is not None and _is_valid_config_json(name, obj):
+                    owned.append((child, sha))
                 else:
-                    obj, _, sha = _read_regular_json(child)
-                    if sha is not None and _is_valid_config_json(name, obj):
-                        owned.append((child, sha))
-                    else:
-                        unowned.append(child)
-            elif name == CONFIG_BACKUPS_DIRNAME and child.is_dir():
+                    unowned.append(child)
+            elif name == CONFIG_BACKUPS_DIRNAME:
+                if _is_reparse_or_symlink(child) or not child.is_dir():
+                    unowned.append(child)
+                    continue
                 owned_dirs.append(child)
                 for bchild in sorted(child.iterdir(), key=lambda p: p.name.lower()):
                     if _is_reparse_or_symlink(bchild):
@@ -998,6 +1006,57 @@ def _collect_owned_data_files(
                                 unowned.append(bfile)
                     else:
                         unowned.append(bchild)
+
+    owned.sort(key=lambda item: _norm_key(item[0]))
+    unowned.sort(key=_norm_key)
+    owned_dirs_unique = sorted(
+        {_norm_key(d): d for d in owned_dirs}.values(),
+        key=lambda p: len(p.parts),
+        reverse=True,
+    )
+    return owned, unowned, owned_dirs_unique
+
+
+def _collect_owned_data_files(
+    cfg_dir: Path,
+    state_dir: Path,
+) -> tuple[list[tuple[Path, str]], list[Path], list[Path], list[Path]]:
+    """Return (owned_files_with_sha, unowned_entries, excluded_entries, owned_dirs_bottom_up).
+
+    Strictly validates file names AND content/schema ownership. Never deletes user config files
+    (profile/roster/policy/pricing + config/.backups/), arbitrary JSON/lock/tmp files,
+    sibling tasks/backups, or state/roundtables/.
+    """
+    owned: list[tuple[Path, str]] = []
+    unowned: list[Path] = []
+    excluded: list[Path] = []
+    owned_dirs: list[Path] = []
+
+    if cfg_dir.is_dir() and _find_reparse_in_path_or_ancestors(cfg_dir) is None:
+        owned_dirs.append(cfg_dir)
+        for child in sorted(cfg_dir.iterdir(), key=lambda p: p.name.lower()):
+            if _is_reparse_or_symlink(child):
+                unowned.append(child)
+                continue
+            name = child.name
+            if name in _USER_CONFIG_FILES or name == CONFIG_BACKUPS_DIRNAME:
+                # User settings and config backups are kept by "data"; removed only via opt-in "config"
+                excluded.append(child)
+                unowned.append(child)
+                continue
+            if child.is_file():
+                if name in _CONFIG_LOCK_FILES:
+                    ok_lk, sha = _is_small_lock_file(child)
+                    if ok_lk and sha is not None:
+                        owned.append((child, sha))
+                    else:
+                        unowned.append(child)
+                else:
+                    obj, _, sha = _read_regular_json(child)
+                    if sha is not None and _is_valid_config_json(name, obj):
+                        owned.append((child, sha))
+                    else:
+                        unowned.append(child)
             else:
                 unowned.append(child)
 
@@ -1567,6 +1626,292 @@ def _rmdir_empty_bottom_up(dirs: Sequence[Path], *, root_dir: Path) -> list[str]
     return removed
 
 
+def _preload_cleanup_modules() -> None:
+    """Import modules needed during/after runtime deletion while the version lease is still held."""
+    from . import config as _cfg_mod  # noqa: F401
+    from . import platform as _plat_mod
+    from . import policy as _pol_mod  # noqa: F401
+    from . import runtime_deploy as _rd_mod  # noqa: F401
+    from . import schema as _sch_mod  # noqa: F401
+    from . import state as _st_mod  # noqa: F401
+
+    try:
+        _plat_mod.get_platform()
+    except Exception:
+        pass
+
+
+def _release_own_runtime_leases(rt_dir: Path) -> list[tuple[Any, list[str], bool]]:
+    """Close open .committed lease handle(s) held by this process under rt_dir.
+
+    Returns records [(module, closed_paths, was_sequence)] so leases can be restored
+    if runtime deletion aborts before removing any files.
+    """
+    rt_prefix = _norm_key(rt_dir).rstrip("\\/") + os.sep
+    released: list[tuple[Any, list[str], bool]] = []
+    seen_mods: set[int] = set()
+
+    for mod in list(sys.modules.values()):
+        if mod is None or id(mod) in seen_mods:
+            continue
+        seen_mods.add(id(mod))
+        val = getattr(mod, "_LOA_VERSION_LEASE_FH", None)
+        if val is None:
+            continue
+        was_seq = isinstance(val, (tuple, list))
+        handles = list(val) if was_seq else [val]
+        kept: list[Any] = []
+        closed_paths: list[str] = []
+        for fh in handles:
+            fname = getattr(fh, "name", None)
+            if (
+                isinstance(fname, str)
+                and fname
+                and hasattr(fh, "close")
+                and _norm_key(fname).startswith(rt_prefix)
+                and Path(fname).name == COMMITTED_MARKER_FILENAME
+            ):
+                try:
+                    fh.close()
+                except OSError:
+                    pass
+                closed_paths.append(fname)
+            else:
+                kept.append(fh)
+        if closed_paths:
+            if not kept:
+                new_val: Any = None
+            elif was_seq:
+                new_val = tuple(kept)
+            else:
+                new_val = kept[0]
+            try:
+                setattr(mod, "_LOA_VERSION_LEASE_FH", new_val)
+            except Exception:
+                pass
+            released.append((mod, closed_paths, was_seq))
+
+    return released
+
+
+def _restore_own_runtime_leases(records: Sequence[tuple[Any, list[str], bool]]) -> None:
+    """Best-effort restore of previously released own .committed leases on pre-delete abort."""
+    for mod, paths, was_seq in records:
+        reopened: list[Any] = []
+        for p in paths:
+            try:
+                reopened.append(open(p, "rb"))
+            except OSError:
+                pass
+        if not reopened:
+            continue
+        cur = getattr(mod, "_LOA_VERSION_LEASE_FH", None)
+        existing = list(cur) if isinstance(cur, (tuple, list)) else ([cur] if cur is not None else [])
+        combined = [*existing, *reopened]
+        try:
+            setattr(
+                mod,
+                "_LOA_VERSION_LEASE_FH",
+                tuple(combined) if (was_seq or len(combined) > 1) else combined[0],
+            )
+        except Exception:
+            for fh in reopened:
+                try:
+                    fh.close()
+                except OSError:
+                    pass
+
+
+def _is_windows_file_in_use(path: Path) -> bool:
+    """Non-destructively test on Windows whether another process holds an open handle on path."""
+    if os.name != "nt" or ctypes is None:
+        return False
+    if _is_reparse_or_symlink(path) or not path.is_file():
+        return False
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    create_file = kernel32.CreateFileW
+    create_file.argtypes = [
+        ctypes.c_wchar_p,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_void_p,
+    ]
+    create_file.restype = ctypes.c_void_p
+    close_handle = kernel32.CloseHandle
+    close_handle.argtypes = [ctypes.c_void_p]
+    close_handle.restype = ctypes.c_int
+
+    invalid_handle = ctypes.c_void_p(-1).value
+    # Request DELETE with dwShareMode=0 so any open handle (including read-only .committed leases)
+    # fails immediately with ERROR_SHARING_VIOLATION (32) without modifying the file.
+    handle = create_file(str(path), 0x00010000, 0, None, 3, 0x80, None)
+    if handle is None or handle == invalid_handle:
+        err = ctypes.get_last_error()
+        if err in (2, 3):  # ERROR_FILE_NOT_FOUND / ERROR_PATH_NOT_FOUND
+            return False
+        return err in (5, 32, 33)  # ACCESS_DENIED / SHARING_VIOLATION / LOCK_VIOLATION
+    close_handle(handle)
+    return False
+
+
+def _find_held_runtime_leases(
+    rt_dir: Path,
+    *,
+    retries: int = 8,
+    delay_sec: float = 0.05,
+) -> tuple[list[str], list[str]]:
+    """Check every runtime version's .committed marker for active leases, retrying briefly."""
+    versions_dir = rt_dir / VERSIONS_DIRNAME
+    if not versions_dir.is_dir() or _is_reparse_or_symlink(versions_dir):
+        return [], []
+
+    attempts = max(1, int(retries))
+    held_versions: list[str] = []
+    held_paths: list[str] = []
+    for attempt in range(attempts):
+        held_versions = []
+        held_paths = []
+        try:
+            vdirs = sorted(versions_dir.iterdir(), key=lambda p: p.name.lower())
+        except OSError:
+            return [], []
+        for vdir in vdirs:
+            if _is_reparse_or_symlink(vdir) or not vdir.is_dir():
+                continue
+            cpath = vdir / COMMITTED_MARKER_FILENAME
+            if cpath.is_file() and not _is_reparse_or_symlink(cpath):
+                if _is_windows_file_in_use(cpath):
+                    held_versions.append(vdir.name)
+                    held_paths.append(str(cpath))
+        if not held_versions:
+            return [], []
+        if attempt + 1 < attempts:
+            time.sleep(delay_sec)
+    return held_versions, held_paths
+
+
+def _detect_boot_runtime_versions(rt_dir: Path) -> set[str]:
+    """Identify version IDs needed for the runtime's entry shim to boot on rerun."""
+    boot_vids: set[str] = set()
+    ptr_obj, _, _ = _read_regular_json(rt_dir / POINTER_FILENAME)
+    if isinstance(ptr_obj, dict):
+        cur_vid = ptr_obj.get("version_id")
+        if isinstance(cur_vid, str) and is_valid_version_id(cur_vid):
+            boot_vids.add(cur_vid)
+    cli_mod = sys.modules.get("lordofagent.cli")
+    run_vid = getattr(cli_mod, "_RUNTIME_VERSION_ID", None) if cli_mod is not None else None
+    if isinstance(run_vid, str) and is_valid_version_id(run_vid):
+        boot_vids.add(run_vid)
+    try:
+        rel_self = Path(__file__).resolve().relative_to(rt_dir.resolve())
+        if len(rel_self.parts) >= 2 and rel_self.parts[0] == VERSIONS_DIRNAME:
+            if is_valid_version_id(rel_self.parts[1]):
+                boot_vids.add(rel_self.parts[1])
+    except (OSError, ValueError):
+        pass
+    return boot_vids
+
+
+def _plan_runtime_deletion_stages(
+    rt_dir: Path,
+    owned_pairs: Sequence[tuple[Path, str]],
+) -> dict[str, Any]:
+    """Order runtime file deletions so non-active/non-core files go first and entry shims go last."""
+    boot_vids = _detect_boot_runtime_versions(rt_dir)
+    rt_abs = Path(os.path.abspath(str(rt_dir)))
+
+    non_active_content: dict[str, list[tuple[Path, str]]] = {}
+    non_active_markers: dict[str, list[tuple[Path, str]]] = {}
+    active_non_boot: list[tuple[Path, str]] = []
+    active_core: list[tuple[Path, str]] = []
+    active_core_last: list[tuple[Path, str]] = []
+    active_markers: list[tuple[Path, str]] = []
+    root_meta: list[tuple[Path, str]] = []
+    hook_shims_pyc: list[tuple[Path, str]] = []
+    hook_shims_entry: list[tuple[Path, str]] = []
+    hook_shims_boot: list[tuple[Path, str]] = []
+    pointer_items: list[tuple[Path, str]] = []
+    hub_pyc_items: list[tuple[Path, str]] = []
+    hub_shim_items: list[tuple[Path, str]] = []
+
+    for pair in owned_pairs:
+        fpath, _ = pair
+        try:
+            rel_parts = Path(os.path.abspath(str(fpath))).relative_to(rt_abs).parts
+        except ValueError:
+            root_meta.append(pair)
+            continue
+        low_parts = tuple(p.lower() for p in rel_parts)
+        if len(rel_parts) >= 3 and low_parts[0] == VERSIONS_DIRNAME.lower():
+            vid = rel_parts[1]
+            inner_low = low_parts[2:]
+            is_marker = len(inner_low) == 1 and inner_low[0] in (
+                COMMITTED_MARKER_FILENAME.lower(),
+                "manifest.json",
+            )
+            if vid not in boot_vids:
+                if is_marker:
+                    non_active_markers.setdefault(vid, []).append(pair)
+                else:
+                    non_active_content.setdefault(vid, []).append(pair)
+            else:
+                if is_marker:
+                    active_markers.append(pair)
+                elif inner_low[0] == "core":
+                    if inner_low in (("core", "hub.py"), ("core", "lordofagent", "__init__.py")):
+                        active_core_last.append(pair)
+                    else:
+                        active_core.append(pair)
+                else:
+                    active_non_boot.append(pair)
+        elif low_parts == ("core", "hub.py"):
+            hub_shim_items.append(pair)
+        elif len(low_parts) == 3 and low_parts[0] == "core" and low_parts[1] == "__pycache__":
+            hub_pyc_items.append(pair)
+        elif low_parts == (POINTER_FILENAME.lower(),):
+            pointer_items.append(pair)
+        elif low_parts[0] == "hooks":
+            if len(low_parts) >= 2 and low_parts[1] == "__pycache__":
+                hook_shims_pyc.append(pair)
+            elif len(low_parts) == 2 and is_managed_boot_shim_name(rel_parts[1]):
+                hook_shims_boot.append(pair)
+            else:
+                hook_shims_entry.append(pair)
+        else:
+            root_meta.append(pair)
+
+    def _marker_sort_key(item: tuple[Path, str]) -> tuple[int, str]:
+        # Remove .committed before manifest.json inside a version dir
+        name = item[0].name.lower()
+        return (0 if name == COMMITTED_MARKER_FILENAME.lower() else 1, _norm_key(item[0]))
+
+    for vid in non_active_markers:
+        non_active_markers[vid].sort(key=_marker_sort_key)
+    active_markers.sort(key=_marker_sort_key)
+
+    return {
+        "boot_vids": boot_vids,
+        "non_active_vids": sorted(set(non_active_content.keys()) | set(non_active_markers.keys())),
+        "non_active_content": non_active_content,
+        "non_active_markers": non_active_markers,
+        "active_non_boot": active_non_boot,
+        "active_core": [*active_core, *active_core_last],
+        "active_markers": active_markers,
+        "root_meta": root_meta,
+        "entry_shims_last": [
+            *hook_shims_pyc,
+            *hook_shims_entry,
+            *hook_shims_boot,
+            *pointer_items,
+            *hub_pyc_items,
+            *hub_shim_items,
+        ],
+    }
+
+
 def _build_standalone_cleanup_command(
     *,
     cfg_dir: Path,
@@ -1805,6 +2150,17 @@ def inventory_integrations(
         f"{normalize_digest_path(p)}:{sha}" for p, sha in rt_tbl_owned_pairs
     ]
 
+    # 7. Config: opt-in removal of user settings (profile/roster/policy/pricing + config/.backups/)
+    if cfg_root_ok:
+        cfg_owned_pairs, cfg_unowned, _ = _collect_owned_config_files(cfg_dir)
+    else:
+        cfg_owned_pairs, cfg_unowned = [], []
+    cfg_paths = [str(p) for p, _ in cfg_owned_pairs]
+    cfg_bytes = sum(_file_size_bytes(p) for p, _ in cfg_owned_pairs)
+    cfg_digest_items = [
+        f"{normalize_digest_path(p)}:{sha}" for p, sha in cfg_owned_pairs
+    ]
+
     has_active, active_tids = _has_active_background_tasks(eff_state_dir) if state_root_ok else (False, [])
 
     resolved_targets = {
@@ -1814,6 +2170,7 @@ def inventory_integrations(
         "runtime": rt_paths,
         "data": data_paths,
         "roundtables": rt_tbl_paths,
+        "config": cfg_paths,
     }
     inventory_digest = compute_operation_digest(
         action="cleanup_inventory",
@@ -1829,11 +2186,13 @@ def inventory_integrations(
                 "runtime": rt_digest_items,
                 "data": data_digest_items,
                 "roundtables": rt_tbl_digest_items,
+                "config": cfg_digest_items,
             },
             "unowned": {
                 "runtime": [normalize_digest_path(p) for p in rt_unowned],
                 "data": [normalize_digest_path(p) for p in data_unowned],
                 "roundtables": [normalize_digest_path(p) for p in rt_tbl_unowned],
+                "config": [normalize_digest_path(p) for p in cfg_unowned],
             },
         },
     )
@@ -1917,6 +2276,16 @@ def inventory_integrations(
                 "active_roundtable_ids": list(rt_tbl_info["active_roundtable_ids"]),
                 "purgeable_roundtable_ids": list(rt_tbl_info["purgeable_roundtable_ids"]),
                 "bytes": rt_tbl_bytes,
+            },
+            "config": {
+                "present": len(cfg_owned_pairs) > 0,
+                "unsafe_root": not cfg_root_ok,
+                "unsafe_reason": cfg_root_err,
+                "root": str(cfg_dir),
+                "paths": cfg_paths,
+                "owned_file_count": len(cfg_owned_pairs),
+                "unowned_entries": [str(p) for p in cfg_unowned],
+                "bytes": cfg_bytes,
             },
         },
     }
@@ -2024,12 +2393,12 @@ def apply_cleanup(
             details={"caller_identity": caller_ident.to_dict()},
         )
 
-    if ("runtime" in ordered or "data" in ordered) and inv["active_tasks_running"]:
+    if ("runtime" in ordered or "data" in ordered or "config" in ordered) and inv["active_tasks_running"]:
         return {
             "ok": False,
             "error": "active_tasks_running",
             "message": (
-                "Cannot remove runtime or data while background hub tasks are running "
+                "Cannot remove runtime, data, or config while background hub tasks are running "
                 f"({', '.join(inv['active_task_ids'])}). Stop or wait for tasks first."
             ),
             "active_task_ids": inv["active_task_ids"],
@@ -2226,36 +2595,128 @@ def apply_cleanup(
                     "removed": False,
                 }
             else:
-                rt_owned_pairs, rt_unowned, rt_owned_dirs = _collect_owned_runtime_files(eff_rt_dir)
-                removed_rt_files: list[str] = []
-                rt_preserved: list[str] = []
-                for fpath, exp_sha in rt_owned_pairs:
-                    ok_del, del_err = _safe_unlink_verified(
-                        fpath, expected_sha256=exp_sha, root_dir=eff_rt_dir
+                # Preload everything needed while our own version lease is still held so
+                # no lazy import or bytecode write occurs after lease release or deletion.
+                _preload_cleanup_modules()
+                prev_dont_write_bytecode = sys.dont_write_bytecode
+                sys.dont_write_bytecode = True
+                try:
+                    rt_owned_pairs, rt_unowned, rt_owned_dirs = _collect_owned_runtime_files(
+                        eff_rt_dir
                     )
-                    if ok_del:
-                        removed_rt_files.append(str(fpath))
-                    elif del_err in ("reparse_point", "modified_since_verify"):
-                        rt_preserved.append(str(fpath))
-                    elif del_err != "missing_or_unreadable":
-                        errors.append(f"runtime({fpath}): {del_err}")
-                for u in rt_unowned:
-                    rt_preserved.append(str(u))
-                for p_str in rt_preserved:
-                    if p_str not in preserved_unowned_paths:
-                        preserved_unowned_paths.append(p_str)
-                removed_rt_dirs = _rmdir_empty_bottom_up(
-                    [*rt_owned_dirs, eff_rt_dir], root_dir=eff_rt_dir
-                )
-                results["runtime"] = {
-                    "ok": not any(e.startswith("runtime(") for e in errors),
-                    "path": str(eff_rt_dir),
-                    "removed": bool(removed_rt_files) or bool(removed_rt_dirs),
-                    "removed_files": removed_rt_files,
-                    "removed_dirs": removed_rt_dirs,
-                    "removed_entries": removed_rt_files,
-                    "preserved_unowned_paths": rt_preserved,
-                }
+                    released_leases = _release_own_runtime_leases(eff_rt_dir)
+                    held_versions, held_paths = _find_held_runtime_leases(eff_rt_dir)
+                    if held_versions:
+                        _restore_own_runtime_leases(released_leases)
+                        held_label = ", ".join(held_versions)
+                        msg = (
+                            f"Another LordOfAgent process is currently using runtime version(s) "
+                            f"({held_label}). Close active LordOfAgent terminals, hooks, or VS Code "
+                            "windows using this runtime and run cleanup again."
+                        )
+                        errors.append(f"runtime: {msg}")
+                        rt_preserved = [str(u) for u in rt_unowned]
+                        for p_str in rt_preserved:
+                            if p_str not in preserved_unowned_paths:
+                                preserved_unowned_paths.append(p_str)
+                        results["runtime"] = {
+                            "ok": False,
+                            "error": "runtime_in_use",
+                            "message": msg,
+                            "held_versions": held_versions,
+                            "held_paths": held_paths,
+                            "path": str(eff_rt_dir),
+                            "removed": False,
+                            "removed_files": [],
+                            "removed_dirs": [],
+                            "removed_entries": [],
+                            "preserved_unowned_paths": rt_preserved,
+                        }
+                    else:
+                        stages = _plan_runtime_deletion_stages(eff_rt_dir, rt_owned_pairs)
+                        removed_rt_files: list[str] = []
+                        rt_preserved = []
+                        rt_stage_errors: list[str] = []
+                        clean_non_active_vids: set[str] = set()
+
+                        def _unlink_stage(
+                            pairs: Sequence[tuple[Path, str]],
+                        ) -> bool:
+                            stage_ok = True
+                            for fpath, exp_sha in pairs:
+                                ok_del, del_err = _safe_unlink_verified(
+                                    fpath, expected_sha256=exp_sha, root_dir=eff_rt_dir
+                                )
+                                if ok_del:
+                                    removed_rt_files.append(str(fpath))
+                                elif del_err in ("reparse_point", "modified_since_verify"):
+                                    rt_preserved.append(str(fpath))
+                                elif del_err != "missing_or_unreadable":
+                                    err_msg = f"runtime({fpath}): {del_err}"
+                                    errors.append(err_msg)
+                                    rt_stage_errors.append(err_msg)
+                                    stage_ok = False
+                            return stage_ok
+
+                        # Stage 1 & 2: Non-active versions first (content, then markers if clean)
+                        for nav in stages["non_active_vids"]:
+                            if _unlink_stage(stages["non_active_content"].get(nav, ())):
+                                if _unlink_stage(stages["non_active_markers"].get(nav, ())):
+                                    clean_non_active_vids.add(nav)
+
+                        # Stage 3: Active version non-boot files (executors, hooks, defaults, etc.)
+                        _unlink_stage(stages["active_non_boot"])
+
+                        # Only proceed to delete active core, markers, pointer, and entry shims
+                        # if Stages 1-3 succeeded without error; otherwise keep the runtime bootable
+                        # so cleanup can simply be run again.
+                        if not rt_stage_errors:
+                            if _unlink_stage(stages["active_core"]):
+                                if _unlink_stage(
+                                    [*stages["active_markers"], *stages["root_meta"]]
+                                ):
+                                    _unlink_stage(stages["entry_shims_last"])
+                        else:
+                            _restore_own_runtime_leases(released_leases)
+
+                        for u in rt_unowned:
+                            rt_preserved.append(str(u))
+                        for p_str in rt_preserved:
+                            if p_str not in preserved_unowned_paths:
+                                preserved_unowned_paths.append(p_str)
+
+                        if not rt_stage_errors:
+                            removed_rt_dirs = _rmdir_empty_bottom_up(
+                                [*rt_owned_dirs, eff_rt_dir], root_dir=eff_rt_dir
+                            )
+                        else:
+                            # Preserve active version & root directories needed to rerun via hub.py
+                            safe_dirs = [
+                                d
+                                for d in rt_owned_dirs
+                                if any(
+                                    _norm_key(d) == _norm_key(eff_rt_dir / VERSIONS_DIRNAME / nav)
+                                    or _norm_key(d).startswith(
+                                        _norm_key(eff_rt_dir / VERSIONS_DIRNAME / nav) + os.sep
+                                    )
+                                    for nav in clean_non_active_vids
+                                )
+                            ]
+                            removed_rt_dirs = _rmdir_empty_bottom_up(
+                                safe_dirs, root_dir=eff_rt_dir
+                            )
+
+                        results["runtime"] = {
+                            "ok": not rt_stage_errors,
+                            "path": str(eff_rt_dir),
+                            "removed": bool(removed_rt_files) or bool(removed_rt_dirs),
+                            "removed_files": removed_rt_files,
+                            "removed_dirs": removed_rt_dirs,
+                            "removed_entries": removed_rt_files,
+                            "preserved_unowned_paths": rt_preserved,
+                        }
+                finally:
+                    sys.dont_write_bytecode = prev_dont_write_bytecode
         else:
             results["runtime"] = {"ok": True, "path": str(eff_rt_dir), "removed": False}
 
@@ -2400,6 +2861,58 @@ def apply_cleanup(
             "preserved_unowned_paths": data_preserved,
             "excluded_entries": data_excluded_list,
         }
+
+    if "config" in ordered:
+        from .policy import _assert_not_live_config_write
+
+        _assert_not_live_config_write(cfg_dir)
+        cfg_ok_c, cfg_err_c = _validate_cleanup_root(cfg_dir, "config", env=em)
+        cfg_removed_files: list[str] = []
+        cfg_removed_dirs: list[str] = []
+        cfg_preserved: list[str] = []
+        if not cfg_ok_c:
+            errors.append(f"config: {cfg_err_c}")
+            results["config"] = {
+                "ok": False,
+                "error": "unsafe_config_root",
+                "message": cfg_err_c,
+                "root": str(cfg_dir),
+                "removed_files": [],
+                "removed_dirs": [],
+                "preserved_unowned_paths": [],
+            }
+        else:
+            cfg_owned_pairs, cfg_unowned_entries, cfg_owned_dirs = _collect_owned_config_files(
+                cfg_dir
+            )
+            for fpath, exp_sha in cfg_owned_pairs:
+                ok_del, del_err = _safe_unlink_verified(
+                    fpath, expected_sha256=exp_sha, root_dir=cfg_dir
+                )
+                if ok_del:
+                    cfg_removed_files.append(str(fpath))
+                elif del_err in ("reparse_point", "modified_since_verify"):
+                    cfg_preserved.append(str(fpath))
+                elif del_err != "missing_or_unreadable":
+                    errors.append(f"config({fpath}): {del_err}")
+            for u in cfg_unowned_entries:
+                cfg_preserved.append(str(u))
+            cfg_removed_dirs = _rmdir_empty_bottom_up(cfg_owned_dirs, root_dir=cfg_dir)
+            removed_cfg_keys = {_norm_key(p) for p in (*cfg_removed_files, *cfg_removed_dirs)}
+            if removed_cfg_keys:
+                preserved_unowned_paths[:] = [
+                    p for p in preserved_unowned_paths if _norm_key(p) not in removed_cfg_keys
+                ]
+            for p_str in cfg_preserved:
+                if p_str not in preserved_unowned_paths:
+                    preserved_unowned_paths.append(p_str)
+            results["config"] = {
+                "ok": not any(e.startswith("config") for e in errors),
+                "root": str(cfg_dir),
+                "removed_files": cfg_removed_files,
+                "removed_dirs": cfg_removed_dirs,
+                "preserved_unowned_paths": cfg_preserved,
+            }
 
     partial = bool(
         errors

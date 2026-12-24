@@ -3,58 +3,319 @@
 from __future__ import annotations
 
 import hashlib
+import json
+import math
 import os
 from pathlib import Path
 import time
 from typing import Any, Mapping, NamedTuple, Sequence
 
-from .accounts import resolve_cli_account, resolve_observed_hook_identity
-from .batch import (
-    _build_batch_verify_spec,
-    _prune_attached_pending,
-    apply_marker_matches_to_batch,
-    format_receipt_text,
-    validate_claimable_batch,
+from .schema import (
+    PACKING_MODES,
+    SESSION_STATUSES,
+    SUPPORTED_CLIS,
+    TASK_CLIS,
+    make_marker,
+    make_session_key,
+    mode_family_for,
+    utc_now_iso,
 )
-from .binding import (
-    bind_session_in_state,
-    confirm_reopen_in_state,
-    fail_reopen_mismatch_in_state,
-    is_live_loa_interactive_session,
-    reconcile_running_session_from_transcript_in_state,
-    upsert_session_in_state,
-)
-from .config import VALID_POLICY_CALLERS, ConfigError, load_config_bundle
-from .ledger import mark_target_compacted, reconcile_source_rewind
-from .policy import (
-    ReviewerEscalationError,
-    canonical_policy_cli,
-    check_reviewer_non_escalation,
-    evaluate_policy,
-    resolve_bound_target_entry,
-)
-from .proc_win import get_process_start_time_ms, toolhelp32_parent_chain
-from .schema import SUPPORTED_CLIS, TASK_CLIS, make_session_key, utc_now_iso
 from .state import StateLock, StateStore, atomic_write_json
-from .tasks import (
-    _extract_notified_ids,
-    _read_inbox_file_unlocked,
-    _task_inbox_path,
-    cli_exited_in_terminal,
-    link_session_to_task_in_state,
-    mark_task_read_in_state,
-    mark_task_unread_in_state,
-    normalize_cli_home,
+
+_VALID_POLICY_CALLERS: tuple[str, ...] = (
+    "human",
+    "claude",
+    "codex",
+    "agy",
+    "unknown",
 )
-from .transcripts import (
-    MarkerMatch,
-    claude_turn_origin,
-    find_markers_for_specs,
-    inspect_pre_submit_transcript,
-    inspect_transcript_state,
-    read_transcript,
-    transcript_tail_is_turn_complete,
-)
+_RECEIPT_TEXT_VERIFYING = "提交待核对…"
+_CLAUDE_HARD_LIMIT = 10_000
+_CODEX_HARD_LIMIT = 10_000
+_AGY_WRAPPER_OVERHEAD_BYTES = 245
+_AGY_HARD_LIMIT_BYTES = 48 * 1024
+
+
+def _is_containment_error(exc: BaseException) -> bool:
+    """Return True when exc is a confined-loader security error that must never be swallowed."""
+    return (
+        type(exc).__name__ == "_CoreContainmentError"
+        or bool(getattr(exc, "_is_loa_containment_error", False))
+    )
+
+
+def _is_over_budget_local(target_cli: str, text: str) -> bool:
+    """Mirror budget.measure_text(target_cli, text).over_budget without importing budget.py."""
+    if target_cli == "claude":
+        return len(text) > _CLAUDE_HARD_LIMIT
+    if target_cli == "codex":
+        ascii_chars = sum(1 for ch in text if ord(ch) < 128)
+        non_ascii = len(text) - ascii_chars
+        return (math.ceil(ascii_chars / 4) + non_ascii) > _CODEX_HARD_LIMIT
+    if target_cli == "agy":
+        return (len(text.encode("utf-8")) + _AGY_WRAPPER_OVERHEAD_BYTES) > _AGY_HARD_LIMIT_BYTES
+    raise ValueError(f"Unsupported CLI: {target_cli!r}")
+
+
+def _upsert_session_in_state_local(
+    state: dict[str, Any],
+    *,
+    cli: str,
+    session_id: str,
+    transcript_path: str | None = None,
+    cwd: str | None = None,
+    status: str | None = None,
+    turn_count: int | None = None,
+    turn_id: str | None = None,
+    last_event_name: str | None = None,
+    last_event_at: str | None = None,
+    extra: dict[str, Any] | None = None,
+    now: str | None = None,
+) -> dict[str, Any]:
+    """Mirror binding.upsert_session_in_state (label=None) without importing binding.py."""
+    session_key = make_session_key(cli, session_id)
+    if status is not None and status not in SESSION_STATUSES:
+        raise ValueError(f"Unsupported session status {status!r}")
+    ts = now or utc_now_iso()
+    sessions = state.setdefault("sessions", {})
+    existing = sessions.get(session_key)
+    if isinstance(existing, dict):
+        sess = existing
+        sess.setdefault("claim_seq", 0)
+        sess.setdefault("status_seq", 0)
+        sess.setdefault("submit_seq", 0)
+        if not isinstance(sess.get("recent_submits"), list):
+            sess["recent_submits"] = []
+        if not isinstance(sess.get("completed_turn_ids"), list):
+            sess["completed_turn_ids"] = []
+        sess.setdefault("active_turn_id", None)
+        sess.setdefault("active_turn_number", None)
+        sess.setdefault("active_turn_prompt_digest", None)
+    else:
+        sess = {
+            "session_key": session_key,
+            "cli": cli,
+            "session_id": session_id.strip(),
+            "label": session_id.strip()[:8],
+            "transcript_path": transcript_path,
+            "cwd": cwd,
+            "term_id": None,
+            "binding_state": "unbound",
+            "status": status or "idle",
+            "turn_count": int(turn_count or 0),
+            "turn_id": turn_id,
+            "active_turn_id": None,
+            "active_turn_number": None,
+            "active_turn_prompt_digest": None,
+            "claim_seq": 0,
+            "status_seq": 0,
+            "submit_seq": 0,
+            "recent_submits": [],
+            "completed_turn_ids": [],
+            "unseen_reply": (status == "your_turn"),
+            "approval_pending": (status == "waiting_for_approval"),
+            "approval_summary": None,
+            "approval_since": ts if status == "waiting_for_approval" else None,
+            "compacted": False,
+            "compacted_at": None,
+            "closed": (status == "closed"),
+            "last_event_name": last_event_name,
+            "last_event_at": last_event_at,
+            "created_at": ts,
+            "updated_at": ts,
+            "extra": dict(extra or {}),
+        }
+        sessions[session_key] = sess
+
+    if transcript_path is not None:
+        sess["transcript_path"] = transcript_path
+    if cwd is not None:
+        sess["cwd"] = cwd
+    if status is not None:
+        sess["status"] = status
+        sess["unseen_reply"] = status == "your_turn"
+        sess["approval_pending"] = status == "waiting_for_approval"
+        if status == "waiting_for_approval" and not sess.get("approval_since"):
+            sess["approval_since"] = ts
+        elif status != "waiting_for_approval":
+            sess["approval_since"] = None
+        if status == "closed":
+            sess["closed"] = True
+    if turn_count is not None:
+        sess["turn_count"] = int(turn_count)
+    if turn_id is not None:
+        sess["turn_id"] = turn_id
+    if last_event_name is not None:
+        sess["last_event_name"] = last_event_name
+    if last_event_at is not None:
+        sess["last_event_at"] = last_event_at
+    if extra:
+        sess.setdefault("extra", {}).update(extra)
+    sess["updated_at"] = ts
+    return sess
+
+
+def _is_live_loa_interactive_session_local(
+    state: dict[str, Any],
+    sess: dict[str, Any] | None,
+) -> bool:
+    """Mirror binding.is_live_loa_interactive_session without importing binding.py."""
+    if not isinstance(sess, dict) or sess.get("closed"):
+        return False
+    tid_task = sess.get("task_id")
+    if isinstance(tid_task, str) and tid_task.strip():
+        tasks_map = state.get("tasks")
+        linked = tasks_map.get(tid_task.strip()) if isinstance(tasks_map, dict) else None
+        if isinstance(linked, dict) and linked.get("status") in (
+            "queued",
+            "running",
+            "waiting_approval",
+            "waiting_user",
+        ):
+            return False
+    if sess.get("parent_session_key"):
+        return False
+    extra = sess.get("extra")
+    if isinstance(extra, dict):
+        if extra.get("parent_conversation_id"):
+            return False
+        rcid = extra.get("root_conversation_id")
+        sid = sess.get("session_id")
+        if (
+            sess.get("cli") == "agy"
+            and isinstance(rcid, str)
+            and rcid.strip()
+            and isinstance(sid, str)
+            and sid.strip()
+            and rcid.strip() != sid.strip()
+        ):
+            return False
+
+    skey = sess.get("session_key")
+    terminals = state.get("terminals")
+    if isinstance(terminals, dict):
+        tid = sess.get("term_id")
+        if isinstance(tid, str) and tid.strip():
+            term = terminals.get(tid.strip())
+            if (
+                isinstance(term, dict)
+                and not term.get("closed")
+                and term.get("binding_state") == "locked"
+                and term.get("session_key") == skey
+            ):
+                return True
+        reopen_tid = sess.get("reopen_term_id")
+        if isinstance(reopen_tid, str) and reopen_tid.strip():
+            rterm = terminals.get(reopen_tid.strip())
+            if (
+                isinstance(rterm, dict)
+                and not rterm.get("closed")
+                and rterm.get("created_by_hub")
+                and rterm.get("binding_state") == "pending_reopen"
+                and rterm.get("reopen_state") == "pending"
+                and rterm.get("expected_session_key") == skey
+            ):
+                return True
+    return False
+
+
+def _validate_claimable_batch_local(
+    batch: Any,
+    *,
+    expected_target_key: str,
+    expected_cli: str,
+    bound_term_id: str | None = None,
+) -> tuple[bool, str]:
+    """Mirror batch.validate_claimable_batch using only schema constants."""
+    if not isinstance(batch, dict):
+        return False, ""
+    if batch.get("status") != "staged":
+        return False, ""
+    batch_id = batch.get("batch_id")
+    if not isinstance(batch_id, str) or not batch_id.strip():
+        return False, ""
+    if not isinstance(expected_target_key, str) or not expected_target_key.strip():
+        return False, ""
+    if batch.get("target_key") != expected_target_key:
+        return False, ""
+    if batch.get("target_cli") != expected_cli:
+        return False, ""
+    batch_tid = batch.get("target_term_id")
+    if batch_tid is not None:
+        if not isinstance(batch_tid, str):
+            return False, ""
+        if bound_term_id is not None and batch_tid != bound_term_id:
+            return False, ""
+    mode_family = batch.get("mode_family")
+    if mode_family not in ("normal", "review"):
+        return False, ""
+    items = batch.get("items")
+    if not isinstance(items, list) or not items:
+        return False, ""
+    if mode_family == "review" and len(items) != 1:
+        return False, ""
+
+    seen_item_ids: set[str] = set()
+    seen_markers: set[str] = set()
+    for item in items:
+        if not isinstance(item, dict):
+            return False, ""
+        if item.get("item_status") != "staged":
+            return False, ""
+        item_id = item.get("item_id")
+        if not isinstance(item_id, str) or not item_id.strip():
+            return False, ""
+        clean_iid = item_id.strip()
+        if clean_iid in seen_item_ids:
+            return False, ""
+        seen_item_ids.add(clean_iid)
+        try:
+            expected_marker = make_marker(clean_iid)
+        except ValueError:
+            return False, ""
+        marker = item.get("marker")
+        if marker != expected_marker or marker in seen_markers:
+            return False, ""
+        seen_markers.add(marker)
+        source_key = item.get("source_key")
+        if not isinstance(source_key, str) or not source_key.strip():
+            return False, ""
+        mode = item.get("mode")
+        if not isinstance(mode, str) or mode not in PACKING_MODES:
+            return False, ""
+        if mode_family_for(mode) != mode_family:
+            return False, ""
+        turns = item.get("turns")
+        if (
+            not isinstance(turns, list)
+            or not turns
+            or not all(type(t) is int and t >= 1 for t in turns)
+        ):
+            return False, ""
+        rendered_item = item.get("rendered_text")
+        if not isinstance(rendered_item, str) or not rendered_item.strip():
+            return False, ""
+        if not rendered_item.startswith(expected_marker):
+            return False, ""
+
+    rendered = "\n\n".join(
+        str(item["rendered_text"])
+        for item in items
+        if isinstance(item, dict) and item.get("rendered_text")
+    )
+    if not rendered.strip():
+        return False, ""
+    if _is_over_budget_local(expected_cli, rendered):
+        return False, ""
+    return True, rendered
+
+
+def _transcript_tail_complete_lazy(cli: str, transcript_path: str | None) -> bool:
+    if not transcript_path or not str(transcript_path).strip():
+        return False
+    from .transcripts import transcript_tail_is_turn_complete
+
+    return transcript_tail_is_turn_complete(cli, transcript_path)
 
 _CLAUDE_ALLOWED_USER_ORIGINS = frozenset(
     {"user", "interactive", "human", "tui", "cli_user"}
@@ -394,13 +655,17 @@ def _safe_transcript_meta(
     if not p.exists():
         return None
     try:
+        from .transcripts import read_transcript
+
         turns = read_transcript(cli, p)
         return (
             len(turns),
             turns.turn_fingerprints,
             [t.turn_id for t in turns],
         )
-    except Exception:
+    except Exception as exc:
+        if _is_containment_error(exc):
+            raise
         return None
 
 
@@ -435,6 +700,8 @@ def _sync_session_rewind_in_state(
             for i in range(common)
         ):
             rewound = True
+
+    from .ledger import reconcile_source_rewind
 
     reconcile_res = reconcile_source_rewind(
         state,
@@ -508,6 +775,12 @@ def _claim_task_inbox_notice(
     """Emit and atomically debounce one-line inbox notice for agy PreInvocation or codex PostToolUse."""
     if cli not in ("agy", "codex"):
         return None
+    from .tasks import (
+        _extract_notified_ids,
+        _read_inbox_file_unlocked,
+        _task_inbox_path,
+    )
+
     try:
         inbox_path = _task_inbox_path(store.state_dir, task_id)
     except ValueError:
@@ -597,8 +870,12 @@ def _handle_task_hook_event(
             hint_tpath = pre_sess.get("transcript_path")
         if is_submit and hint_tpath and _transcript_exists(cli, hint_tpath):
             try:
+                from .transcripts import inspect_transcript_state
+
                 pre_inspect = inspect_transcript_state(cli, hint_tpath)
-            except Exception:
+            except Exception as exc:
+                if _is_containment_error(exc):
+                    raise
                 pre_inspect = None
         elif event_name in ("Stop", "Interrupt"):
             pre_meta = _safe_transcript_meta(cli, hint_tpath)
@@ -608,6 +885,14 @@ def _handle_task_hook_event(
         if event_name in ("PermissionRequest", "Notification")
         else None
     )
+    from .binding import upsert_session_in_state
+    from .tasks import (
+        link_session_to_task_in_state,
+        mark_task_read_in_state,
+        mark_task_unread_in_state,
+        normalize_cli_home,
+    )
+
     resolved_cli_home = normalize_cli_home(
         cli,
         transcript_path=transcript_path or hint_tpath,
@@ -755,6 +1040,8 @@ def _handle_task_hook_event(
                 task["updated_at"] = now
                 mark_task_read_in_state(state, env_task_id)
         elif event_name in ("PreCompact", "PostCompact"):
+            from .ledger import mark_target_compacted
+
             sess["last_event_name"] = event_name
             sess["last_event_at"] = now
             mark_target_compacted(state, session_key, now)
@@ -876,6 +1163,8 @@ def _is_valid_shell_pid_ancestor(
         if type(expected_started_at_ms) is not int or expected_started_at_ms <= 0:
             return False
         if os.name == "nt":
+            from .proc_win import get_process_start_time_ms
+
             actual_ms = get_process_start_time_ms(spid)
             if actual_ms is None or abs(actual_ms - expected_started_at_ms) > 1000:
                 return False
@@ -892,7 +1181,11 @@ def _has_other_live_owner(
 ) -> bool:
     # A user shell whose CLI already exited owns nothing (same rule as check_writer).
     def exited(term: Mapping[str, Any]) -> bool:
-        return cli is not None and cli_exited_in_terminal(term, cli)
+        if cli is None:
+            return False
+        from .tasks import cli_exited_in_terminal
+
+        return cli_exited_in_terminal(term, cli)
 
     if isinstance(existing_sess, Mapping):
         owner_tid = existing_sess.get("term_id")
@@ -919,7 +1212,7 @@ def _has_other_live_owner(
 
 
 def _claude_live_rebind_allowed(cli: str, env_map: Mapping[str, str]) -> bool:
-    """Live-evidence rebind (2026-12-19) applies to Claude user runs only, never task runs."""
+    """Live-evidence rebind applies to Claude user runs only, never task runs."""
     return cli == "claude" and not str(env_map.get("LORDOFAGENT_TASK_ID") or "").strip()
 
 
@@ -1159,6 +1452,8 @@ def _handle_reopen_rejection(
         return
 
     if reason == "reopen_session_mismatch" and term_id and isinstance(term, dict):
+        from .binding import fail_reopen_mismatch_in_state
+
         expected_skey = str(term.get("expected_session_key") or "")
         fail_reopen_mismatch_in_state(
             state,
@@ -1232,6 +1527,8 @@ def _confirm_pending_reopen_if_matched(
     if not env_tid:
         return False
     eff_reconcile = False if on_submit else bool(reconcile_status_from_transcript)
+    from .binding import confirm_reopen_in_state
+
     conf_res = confirm_reopen_in_state(
         state,
         term_id=env_tid,
@@ -1286,7 +1583,7 @@ def _record_rejected_origin(
         return
 
     if reason == "foreign_locked_term" and term_id:
-        upsert_session_in_state(
+        _upsert_session_in_state_local(
             state,
             cli=cli,
             session_id=session_id,
@@ -1314,9 +1611,11 @@ def _reconcile_rejected_stop_in_state(
     eff_tail_ended = (
         pre_tail_ended
         if cur_eff_tpath == pre_tpath
-        else transcript_tail_is_turn_complete(cli, cur_eff_tpath)
+        else _transcript_tail_complete_lazy(cli, cur_eff_tpath)
     )
     if eff_tail_ended:
+        from .binding import reconcile_running_session_from_transcript_in_state
+
         reconcile_running_session_from_transcript_in_state(
             sess,
             now=now,
@@ -1367,7 +1666,7 @@ def _resolve_binding_in_state(
             and existing_skey
             and existing_skey != session_key
         ):
-            # Live evidence wins (user rule 2026-12-19): the CLI verifiably running inside this
+            # Live evidence wins: the CLI verifiably running inside this
             # terminal reports `session_key` (in-place /resume, or a wrong manual binding), so the
             # terminal now belongs to it. Claude only (Codex/agy subagent threads carry their own
             # session ids); delegated task runs never rebind.
@@ -1376,6 +1675,8 @@ def _resolve_binding_in_state(
                 and allow_auto_pid_bind
                 and not str(env_map.get("LORDOFAGENT_TASK_ID") or "").strip()
             ):
+                from .binding import bind_session_in_state
+
                 res = bind_session_in_state(
                     state,
                     term_id=term_id,
@@ -1405,6 +1706,8 @@ def _resolve_binding_in_state(
             expected_skey = term.get("expected_session_key")
             if session_key != expected_skey or term_cli != cli:
                 return False
+            from .binding import confirm_reopen_in_state
+
             res = confirm_reopen_in_state(
                 state,
                 term_id=term_id,
@@ -1432,15 +1735,19 @@ def _resolve_binding_in_state(
                 isinstance(owner_term, dict)
                 and not owner_term.get("closed")
                 and owner_term.get("session_key") == session_key
-                and not cli_exited_in_terminal(owner_term, cli)
             ):
-                sess.setdefault("extra", {})["rejected_takeover_term_id"] = term_id
-                return False
+                from .tasks import cli_exited_in_terminal
+
+                if not cli_exited_in_terminal(owner_term, cli):
+                    sess.setdefault("extra", {})["rejected_takeover_term_id"] = term_id
+                    return False
             if not allow_first_submit_lock:
                 sess.setdefault("extra", {})["observed_term_id"] = term_id
                 if allow_reopen_on_live_event and sess.get("closed"):
                     _reopen_session(state, sess)
                 return False
+            from .binding import bind_session_in_state
+
             res = bind_session_in_state(
                 state,
                 term_id=term_id,
@@ -1470,10 +1777,12 @@ def _resolve_binding_in_state(
                 isinstance(owner_term, dict)
                 and not owner_term.get("closed")
                 and owner_term.get("session_key") == session_key
-                and not cli_exited_in_terminal(owner_term, cli)
             ):
-                sess.setdefault("extra", {})["rejected_takeover_term_id"] = term_id
-                return False
+                from .tasks import cli_exited_in_terminal
+
+                if not cli_exited_in_terminal(owner_term, cli):
+                    sess.setdefault("extra", {})["rejected_takeover_term_id"] = term_id
+                    return False
             sess["term_id"] = term_id
             sess["binding_state"] = "locked"
             sess["binding_source"] = term.get("binding_source") or "hub_env"
@@ -1578,6 +1887,8 @@ def _resolve_binding_in_state(
             )
         ]
     if len(matches) == 1:
+        from .binding import bind_session_in_state
+
         res = bind_session_in_state(
             state,
             term_id=matches[0]["term_id"],
@@ -1734,7 +2045,7 @@ def _record_nested_subagent_session(
         if capture_scope == "managed" and parent_skey not in sessions and child_skey not in sessions:
             raise _AbortNoWrite()
         now = utc_now_iso()
-        sess = upsert_session_in_state(
+        sess = _upsert_session_in_state_local(
             state,
             cli=cli,
             session_id=child_session_id,
@@ -1795,7 +2106,7 @@ def _was_turn_human_interactive(
     submit_seq: int | None = None,
 ) -> bool:
     """Return True iff the completing turn came from a human prompt in a live LoA interactive terminal."""
-    if not is_live_loa_interactive_session(state, sess):
+    if not _is_live_loa_interactive_session_local(state, sess):
         return False
     assert isinstance(sess, dict)
     recents = sess.get("recent_submits")
@@ -2080,12 +2391,58 @@ def _build_inject_output(cli: str, rendered_text: str) -> dict[str, Any]:
     }
 
 
+def _resolve_config_dir_fast_hook(
+    explicit: str | Path | None,
+) -> Path:
+    if explicit is not None and str(explicit).strip():
+        return Path(str(explicit).strip()).expanduser().resolve()
+    env_dir = os.environ.get("LORDOFAGENT_CONFIG_DIR", "").strip()
+    if env_dir:
+        return Path(env_dir).expanduser().resolve()
+    from .platform import get_platform
+
+    try:
+        return get_platform().default_config_dir(lexical=False)
+    except TypeError:
+        return get_platform().default_config_dir()
+    except (NotImplementedError, OSError):
+        local_app_data = os.environ.get("LOCALAPPDATA", "").strip()
+        if local_app_data:
+            return Path(local_app_data) / "LordOfAgent" / "config"
+        return Path.home() / ".config" / "LordOfAgent"
+
+
 def _resolve_capture_scope(
     config_dir: str | Path | None, env_map: Mapping[str, str]
 ) -> str:
     eff_cfg_dir = config_dir or (
         str(env_map.get("LORDOFAGENT_CONFIG_DIR") or "").strip() or None
     )
+    # Fast path: only import full config.py validation when profile.json requests scope="all".
+    # Missing profile.json, unreadable JSON, or any scope != "all" always resolves to "managed".
+    try:
+        cfg_dir = _resolve_config_dir_fast_hook(eff_cfg_dir)
+        prof_path = cfg_dir / "profile.json"
+        if not prof_path.is_file():
+            return "managed"
+        raw = prof_path.read_bytes()
+        if raw.startswith(b"\xef\xbb\xbf"):
+            raw = raw[3:]
+        parsed = json.loads(raw.decode("utf-8"))
+        if not isinstance(parsed, dict):
+            return "managed"
+        cap = parsed.get("capture")
+        if not isinstance(cap, dict):
+            return "managed"
+        if str(cap.get("scope") or "managed").strip().lower() != "all":
+            return "managed"
+    except Exception as exc:
+        if _is_containment_error(exc):
+            raise
+        return "managed"
+
+    from .config import ConfigError, load_config_bundle
+
     try:
         bundle = load_config_bundle(eff_cfg_dir)
     except ConfigError:
@@ -2377,6 +2734,8 @@ def handle_hook_event(
         def _get_ancestors() -> list[int]:
             nonlocal cached_ancestors
             if cached_ancestors is None:
+                from .proc_win import toolhelp32_parent_chain
+
                 cached_ancestors = toolhelp32_parent_chain()
             return cached_ancestors
 
@@ -2404,6 +2763,7 @@ def handle_hook_event(
             )
 
         capture_scope = _resolve_capture_scope(config_dir, env_map)
+        scope_pre_snap: dict[str, Any] | None = None
         if capture_scope == "managed":
             if not store.state_path.is_file():
                 return None
@@ -2423,7 +2783,7 @@ def handle_hook_event(
             turn_meta_hint = _safe_transcript_meta(cli, transcript_path)
             turn_count_hint = turn_meta_hint[0] if turn_meta_hint is not None else None
             ss_tail_complete = (
-                transcript_tail_is_turn_complete(cli, transcript_path)
+                _transcript_tail_complete_lazy(cli, transcript_path)
                 if transcript_path
                 else None
             )
@@ -2489,7 +2849,7 @@ def handle_hook_event(
                 ):
                     return
 
-                sess = upsert_session_in_state(
+                sess = _upsert_session_in_state_local(
                     state,
                     cli=cli,
                     session_id=session_id,
@@ -2534,7 +2894,11 @@ def handle_hook_event(
             return None
 
         if is_submit:
-            pre_snapshot = store.load(fail_open=True)
+            pre_snapshot = (
+                scope_pre_snap
+                if scope_pre_snap is not None
+                else store.load(fail_open=True)
+            )
             if pre_snapshot.get("paused") is True:
                 return None
             pre_sess = pre_snapshot.get("sessions", {}).get(session_key)
@@ -2546,8 +2910,12 @@ def handle_hook_event(
             pre_inspect: tuple[int, int, int, list[str], list[str | None]] | None = None
             if hint_tpath and _transcript_exists(cli, hint_tpath):
                 try:
+                    from .transcripts import inspect_transcript_state
+
                     pre_inspect = inspect_transcript_state(cli, hint_tpath)
-                except Exception:
+                except Exception as exc:
+                    if _is_containment_error(exc):
+                        raise
                     pre_inspect = None
 
             raw_submit_prompt = (
@@ -2569,6 +2937,8 @@ def handle_hook_event(
             if cli == "claude" and _has_staged_batch_for_submit(
                 pre_snapshot, session_key=session_key, env_map=env_map
             ):
+                from .transcripts import claude_turn_origin
+
                 origin = claude_turn_origin(
                     payload, time.sleep, fallback_transcript_path=hint_tpath
                 )
@@ -2637,7 +3007,7 @@ def handle_hook_event(
                 ):
                     return None
 
-                sess = upsert_session_in_state(
+                sess = _upsert_session_in_state_local(
                     state,
                     cli=cli,
                     session_id=session_id,
@@ -2689,7 +3059,7 @@ def handle_hook_event(
                     allow_reopen_on_live_event=True,
                     reconcile_status_from_transcript=False,
                 )
-                base_human_interactive = is_live_loa_interactive_session(state, sess)
+                base_human_interactive = _is_live_loa_interactive_session_local(state, sess)
                 if not verified or sess.get("binding_state") != "locked":
                     sess["active_turn_human_interactive"] = base_human_interactive
                     _record_submit_entry(
@@ -2703,7 +3073,18 @@ def handle_hook_event(
                     return None
 
                 batch = state.get("batches", {}).get(session_key)
-                valid, rendered = validate_claimable_batch(
+                if not isinstance(batch, dict) or batch.get("status") != "staged" or not batch.get("items"):
+                    sess["active_turn_human_interactive"] = base_human_interactive
+                    _record_submit_entry(
+                        sess,
+                        submit_seq=cur_submit_seq,
+                        prompt_digest=submit_prompt_digest,
+                        turn_id=turn_id,
+                        has_claim=False,
+                        human_interactive=base_human_interactive,
+                    )
+                    return None
+                valid, rendered = _validate_claimable_batch_local(
                     batch,
                     expected_target_key=session_key,
                     expected_cli=cli,
@@ -2734,6 +3115,15 @@ def handle_hook_event(
                         human_interactive=base_human_interactive,
                     )
                     return None
+
+                from .accounts import resolve_observed_hook_identity
+                from .policy import (
+                    ReviewerEscalationError,
+                    canonical_policy_cli,
+                    check_reviewer_non_escalation,
+                    evaluate_policy,
+                    resolve_bound_target_entry,
+                )
 
                 eff_cfg_dir = (
                     config_dir
@@ -2789,6 +3179,8 @@ def handle_hook_event(
                         else None
                     )
                 except Exception as exc:
+                    if _is_containment_error(exc):
+                        raise
                     current_home_key = None
                     identity_resolution_error = f"{type(exc).__name__}: {exc}"
 
@@ -2820,7 +3212,7 @@ def handle_hook_event(
                         blocked_reason = "provenance_missing_or_ambiguous: batch missing staged_by_caller"
                     else:
                         b_caller = b_caller_raw.strip().lower()
-                        if b_caller not in VALID_POLICY_CALLERS or b_caller == "unknown":
+                        if b_caller not in _VALID_POLICY_CALLERS or b_caller == "unknown":
                             blocked_effect = "reconfirm_required"
                             blocked_reason = f"provenance_missing_or_ambiguous: invalid batch caller {b_caller!r}"
                         else:
@@ -2892,7 +3284,7 @@ def handle_hook_event(
                             )
                             break
                         ic_caller = ic_raw.strip().lower()
-                        if ic_caller not in VALID_POLICY_CALLERS or ic_caller == "unknown":
+                        if ic_caller not in _VALID_POLICY_CALLERS or ic_caller == "unknown":
                             blocked_effect = "reconfirm_required"
                             blocked_reason = (
                                 f"provenance_missing_or_ambiguous: item {item_entry.get('item_id')!r} "
@@ -3059,7 +3451,7 @@ def handle_hook_event(
                 for item in batch.get("items", []):
                     if isinstance(item, dict) and item.get("item_status") == "staged":
                         item["item_status"] = "verifying"
-                        item["receipt_text"] = format_receipt_text("verifying")
+                        item["receipt_text"] = _RECEIPT_TEXT_VERIFYING
                 _record_submit_entry(
                     sess,
                     submit_seq=cur_submit_seq,
@@ -3074,6 +3466,8 @@ def handle_hook_event(
                 try:
                     return store.mutate(_op_submit)
                 except _NeedClaudeOriginCheck:
+                    from .transcripts import claude_turn_origin
+
                     origin = claude_turn_origin(
                         payload, time.sleep, fallback_transcript_path=hint_tpath
                     )
@@ -3143,7 +3537,7 @@ def handle_hook_event(
                     )
                     return
 
-                sess = upsert_session_in_state(
+                sess = _upsert_session_in_state_local(
                     state,
                     cli=cli,
                     session_id=session_id,
@@ -3194,7 +3588,11 @@ def handle_hook_event(
             raw_stop_steps = payload.get("initialNumSteps") if cli == "agy" else None
             stop_steps = raw_stop_steps if type(raw_stop_steps) is int else None
 
-            pre_snap = store.load(fail_open=True)
+            pre_snap = (
+                scope_pre_snap
+                if scope_pre_snap is not None
+                else store.load(fail_open=True)
+            )
             if pre_snap.get("paused") is True:
                 return None
             pre_sess = pre_snap.get("sessions", {}).get(session_key)
@@ -3214,7 +3612,7 @@ def handle_hook_event(
                 require_env_on_hub_session=True,
             )
             if not pre_ok:
-                tail_ended = transcript_tail_is_turn_complete(cli, eff_tpath)
+                tail_ended = _transcript_tail_complete_lazy(cli, eff_tpath)
 
                 def _op_reject_stop(state: dict[str, Any]) -> None:
                     if state.get("paused") is True:
@@ -3321,21 +3719,27 @@ def handle_hook_event(
                 snapshot_submit_seq=snapshot_submit_seq,
                 is_stale_turn=is_stale_turn,
             )
-            specs = [
-                s
-                for b in plan.scan_batches
-                if (s := _build_batch_verify_spec(b, only_verifying=True)) is not None
-            ]
+            specs: list[dict[str, Any]] = []
+            if plan.scan_batches:
+                from .batch import _build_batch_verify_spec
+
+                specs = [
+                    s
+                    for b in plan.scan_batches
+                    if (s := _build_batch_verify_spec(b, only_verifying=True)) is not None
+                ]
             scan_ids = {str(s["id"]) for s in specs}
 
             t_exists = bool(eff_tpath) and _transcript_exists(cli, eff_tpath)
-            matches_by_bid: dict[str, dict[str, MarkerMatch]] = {}
+            matches_by_bid: dict[str, dict[str, Any]] = {}
             parsed_tcount_raw: Any = None
             parsed_tcount: int | None = None
             parsed_fps: list[str] | None = None
             parsed_tids: list[str | None] | None = None
             if t_exists and eff_tpath:
                 try:
+                    from .transcripts import find_markers_for_specs
+
                     matches_by_bid, parsed_tcount_raw = find_markers_for_specs(
                         cli, eff_tpath, specs
                     )
@@ -3343,10 +3747,12 @@ def handle_hook_event(
                         parsed_tcount = int(parsed_tcount_raw)
                         parsed_fps = getattr(parsed_tcount_raw, "turn_fingerprints", None)
                         parsed_tids = getattr(parsed_tcount_raw, "turn_ids", None)
-                except Exception:
+                except Exception as exc:
+                    if _is_containment_error(exc):
+                        raise
                     matches_by_bid, parsed_tcount = {}, None
                     parsed_fps, parsed_tids = None, None
-            tail_ended = transcript_tail_is_turn_complete(cli, eff_tpath)
+            tail_ended = _transcript_tail_complete_lazy(cli, eff_tpath) if t_exists else False
 
             def _op_commit_pass1(state: dict[str, Any]) -> dict[str, Any]:
                 if state.get("paused") is True:
@@ -3478,7 +3884,7 @@ def handle_hook_event(
                 )
 
                 if allow_status_update:
-                    sess = upsert_session_in_state(
+                    sess = _upsert_session_in_state_local(
                         state,
                         cli=cli,
                         session_id=session_id,
@@ -3607,6 +4013,12 @@ def handle_hook_event(
 
                 retry_specs: list[dict[str, Any]] = []
                 if scan_ids:
+                    from .batch import (
+                        _build_batch_verify_spec,
+                        _prune_attached_pending,
+                        apply_marker_matches_to_batch,
+                    )
+
                     for b in _find_batches_by_ids(state, session_key, scan_ids):
                         bid = b["batch_id"]
                         b_sub_seq = b.get("claimed_submit_seq")
@@ -3674,17 +4086,22 @@ def handle_hook_event(
                         "cli": cli, "status": "failed", "model": extra.get("model") or session.get("model"),
                         "cli_home": session.get("cli_home"),
                     }, config_dir or env_map.get("LORDOFAGENT_CONFIG_DIR"))
-                except Exception:
-                    pass
+                except Exception as exc:
+                    if _is_containment_error(exc):
+                        raise
 
             retry_specs: list[dict[str, Any]] = commit1.get("retry_specs") or []
             if retry_specs and eff_tpath:
                 time.sleep(0.08)
                 try:
+                    from .transcripts import find_markers_for_specs
+
                     matches_by_bid2, parsed_tcount2 = find_markers_for_specs(
                         cli, eff_tpath, retry_specs
                     )
-                except Exception:
+                except Exception as exc:
+                    if _is_containment_error(exc):
+                        raise
                     matches_by_bid2, parsed_tcount2 = {}, None
                 retry_ids = {str(s["id"]) for s in retry_specs}
 
@@ -3724,6 +4141,11 @@ def handle_hook_event(
                         else:
                             sess["turn_count"] = int(parsed_tcount2)
                         sess["updated_at"] = now
+
+                    from .batch import (
+                        _prune_attached_pending,
+                        apply_marker_matches_to_batch,
+                    )
 
                     live_claim_seq2 = (
                         int(sess.get("claim_seq") or 0)
@@ -3813,7 +4235,9 @@ def handle_hook_event(
                         now=now,
                     )
                     return
-                sess = upsert_session_in_state(
+                from .ledger import mark_target_compacted
+
+                sess = _upsert_session_in_state_local(
                     state,
                     cli=cli,
                     session_id=session_id,
@@ -3846,5 +4270,7 @@ def handle_hook_event(
             return None
 
         return None
-    except Exception:
+    except Exception as exc:
+        if _is_containment_error(exc):
+            raise
         return None

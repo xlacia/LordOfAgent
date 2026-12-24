@@ -640,7 +640,7 @@ export class SidebarProvider
       return { ok: false, error: "target_closed", targetKey: resolvedTargetKey };
     }
 
-    // Single pair-scoped latest-complete-round check (Audit §5: include signed snapshot -> 1 total parse)
+    // Single pair-scoped latest-complete-round check (includes signed snapshot in one parse)
     let roundNum = qsModel.latestCompleteRound;
     let roundFp = qsModel.latestCompleteTurnFp;
     let destBatchId: string | undefined;
@@ -1834,7 +1834,7 @@ export class SidebarProvider
               tooltip: vm.pending.badgeTooltip,
             }
           : undefined;
-      // Audit §4.2: Skip body construction and postMessage while hidden; one catch-up on reveal.
+      // Skip body construction and postMessage while hidden; one catch-up on reveal.
       if (this.view.visible === false) {
         this.dirtyWhileHidden = true;
         recordPerfCounter("sidebarHiddenSkips", 1);
@@ -4232,11 +4232,11 @@ export class SidebarProvider
             !sess ||
             ((sess.closed || sess.status === "closed") && !livePendingReopen)
           ) {
-            // Closed row click never relaunches; explicit "打开" click triggers reopen (§6).
+            // Closed row click never relaunches; explicit "打开" click triggers reopen.
             break;
           }
-          // Single click only focuses a live terminal; it never opens the bind picker (a picker on
-          // the first click of a double-click led to a wrong manual binding, 2026-12-19).
+          // Single click only focuses a live terminal; it never opens the bind picker
+          // so double-clicking a row cannot trigger an unintended manual binding.
           if (
             (sess.binding_state === "locked" && sess.term_id) ||
             livePendingReopen !== null
@@ -5659,7 +5659,7 @@ export class SidebarProvider
   }
 
   private renderPendingBatch(batch: CardPendingBatchModel): string {
-    // R13: Short attached receipt that folds away cleanly once dismissed.
+    // Short attached receipt that folds away cleanly once dismissed.
     if (batch.status === "attached" && batch.attachedReceiptText) {
       return `<div class="pending-box pending-attached-receipt">
         <div class="pending-top">

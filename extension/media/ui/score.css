@@ -1212,9 +1212,17 @@ svg text {
 }
 
 .sr:hover .tl,
-.sr:focus-within .tl {
+.sr:has(:focus-visible) .tl,
+.sr:focus-visible .tl {
   opacity: 1;
   pointer-events: auto;
+}
+
+/* The buttons take the instrument's place; its box stays so the text does not reflow. */
+.sr:hover:has(.tl) .ib,
+.sr:has(:focus-visible):has(.tl) .ib,
+.sr:focus-visible:has(.tl) .ib {
+  visibility: hidden;
 }
 
 .tl .ic,
@@ -1230,6 +1238,12 @@ svg text {
     opacity: 1;
     pointer-events: auto;
     background: none;
+  }
+
+  .sr:hover:has(.tl) .ib,
+  .sr:has(:focus-visible):has(.tl) .ib,
+  .sr:focus-visible:has(.tl) .ib {
+    visibility: visible;
   }
 }
 
@@ -1578,6 +1592,7 @@ body.loa-dragging .drops {
   display: flex;
   gap: 5px;
   align-items: center;
+  justify-content: center;
 }
 
 .new button:hover {
@@ -2191,6 +2206,7 @@ body.loa-dragging .drops {
 /* ==================== PLUGIN INTERACTIVE EXTENSIONS ==================== */
 
 .readiness {
+  overflow-wrap: anywhere;
   padding: 16px 14px;
   display: flex;
   flex-direction: column;
@@ -2209,6 +2225,8 @@ body.loa-dragging .drops {
 }
 
 .pill {
+  min-width: 0;
+  max-width: 100%;
   display: inline-flex;
   align-items: center;
   gap: 4px;

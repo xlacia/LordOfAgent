@@ -429,10 +429,19 @@ def _assert_not_live_write_target(target_path: Path) -> None:
             )
 
 
-def _atomic_write_json_fast(path: Path, data: Any, retries: int = 12) -> None:
-    """Stdlib-only atomic UTF-8 JSON write with Windows sharing retry."""
+def _dump_json(data: Any, *, compact: bool) -> str:
+    if compact:
+        return json.dumps(data, ensure_ascii=False, separators=(",", ":")) + "\n"
+    return json.dumps(data, ensure_ascii=False, indent=2) + "\n"
+
+
+def _atomic_write_json_fast(path: Path, data: Any, retries: int = 12, *, compact: bool = False) -> None:
+    """Stdlib-only atomic UTF-8 JSON write with Windows sharing retry.
+
+    `compact` is for files only programs read; files a person may open or edit stay indented.
+    """
     _assert_not_live_write_target(path)
-    payload = (json.dumps(data, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    payload = _dump_json(data, compact=compact).encode("utf-8")
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp_name = f".{path.name}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}.tmp"
     tmp_path = path.parent / tmp_name
@@ -1073,10 +1082,11 @@ def _match_litellm_model(
 
 def _default_litellm_fetcher(url: str, timeout: float) -> dict[str, Any]:
     import urllib.request
+    from .schema import CORE_VERSION
 
     req = urllib.request.Request(
         url,
-        headers={"User-Agent": "LordOfAgent-Pricing/0.9.2", "Accept": "application/json"},
+        headers={"User-Agent": f"LordOfAgent-Pricing/{CORE_VERSION}", "Accept": "application/json"},
     )
     with urllib.request.urlopen(req, timeout=float(timeout)) as resp:  # noqa: S310 - HTTPS pricing URL
         raw = resp.read(16 * 1024 * 1024)
@@ -1384,7 +1394,59 @@ def maybe_refresh_litellm_pricing_async(
     return _spawn_catalogue_refresh(cfg_dir, targets, now_dt)
 
 
-def refresh_failed_cli_task(task: Mapping[str, Any], config_dir: str | Path | None) -> bool:
+def _plan_failed_task_litellm_refresh(
+    cfg_dir: Path,
+    profile: Mapping[str, Any],
+    cli: str,
+    model: Any,
+    *,
+    now_dt: datetime,
+) -> tuple[list[tuple[str, str]], bool]:
+    """Gate failed-task LiteLLM download on the documented conditions:
+    pricing.autoFetchLiteLLM AND (task's model has no local price OR local table > 30 days old).
+    """
+    pricing_cfg = profile.get("pricing") if isinstance(profile.get("pricing"), Mapping) else {}
+    if pricing_cfg.get("autoFetchLiteLLM", True) is False:
+        return [], False
+    try:
+        pricing = load_pricing(config_dir=cfg_dir)
+    except Exception:
+        # Malformed user pricing.json must not break background catalogue refresh;
+        # evaluate against defaults + litellm cache without modifying pricing.json.
+        pricing = default_pricing()
+        litellm_cache = _read_litellm_pricing_cache(cfg_dir)
+        if isinstance(litellm_cache, Mapping):
+            lc_provs = litellm_cache.get("providers")
+            if isinstance(lc_provs, Mapping):
+                for p in VALID_PRICING_PROVIDERS:
+                    p_rates = lc_provs.get(p)
+                    if isinstance(p_rates, Mapping):
+                        pricing.setdefault("providers", {}).setdefault(p, {})
+                        for mk, mv in p_rates.items():
+                            if mk not in pricing["providers"][p]:
+                                pricing["providers"][p][mk] = mv
+    clean_model = model.strip() if isinstance(model, str) else ""
+    unpriced_models: list[dict[str, Any]] = []
+    if clean_model and clean_model != "unknown":
+        rates, _, _ = lookup_model_price(pricing, cli, clean_model)
+        if rates is None:
+            unpriced_models.append({"provider": cli, "model": clean_model, "tokens": 1})
+    return _litellm_refresh_plan(
+        cfg_dir,
+        pricing,
+        unpriced_models,
+        profile,
+        has_active_usage=True,
+        now_dt=now_dt,
+    )
+
+
+def refresh_failed_cli_task(
+    task: Mapping[str, Any],
+    config_dir: str | Path | None,
+    *,
+    now: datetime | str | int | float | None = None,
+) -> bool:
     """Schedule metadata only, even when model selection failed before token one."""
     cli = task.get("cli")
     if cli not in VALID_PRICING_PROVIDERS or task.get("status") != "failed" or _is_test_mode_active():
@@ -1394,13 +1456,19 @@ def refresh_failed_cli_task(task: Mapping[str, Any], config_dir: str | Path | No
     bundle = load_config_bundle(config_dir=config_dir)
     profile = bundle["profile"]
     privacy = profile["privacy"]
-    if not (profile["pricing"].get("autoFetchLiteLLM", True)
-            or (cli == "agy" and privacy.get("autoAgyUsageProbes"))
-            or (cli == "codex" and privacy.get("readAccountUsageFiles"))):
+    cfg_path = Path(bundle["config_dir"])
+    now_dt = _resolve_now_dt(now)
+    wants_native = (
+        (cli == "agy" and bool(privacy.get("autoAgyUsageProbes")))
+        or (cli == "codex" and bool(privacy.get("readAccountUsageFiles")))
+    )
+    litellm_targets, litellm_stale = _plan_failed_task_litellm_refresh(
+        cfg_path, profile, cli, task.get("model"), now_dt=now_dt
+    )
+    if not (wants_native or litellm_targets or litellm_stale):
         return False
     request = {"cli": cli, "model": task.get("model"), "home": task.get("cli_home")}
-    return _spawn_catalogue_refresh(Path(bundle["config_dir"]), [], datetime.now(timezone.utc),
-                                    failure=request)
+    return _spawn_catalogue_refresh(cfg_path, [], now_dt, failure=request)
 
 
 def _spawn_catalogue_refresh(
@@ -1512,11 +1580,18 @@ def _public_model_ids(cli: str, catalogue: Mapping[str, Any]) -> list[str]:
                    and isinstance(rate, Mapping) and _litellm_rate_from_record(rate) is not None})
 
 
-def _refresh_cli_catalogue(cfg: Path, profile: Mapping[str, Any], request: Mapping[str, Any]) -> None:
+def _refresh_cli_catalogue(
+    cfg: Path,
+    profile: Mapping[str, Any],
+    request: Mapping[str, Any],
+    *,
+    now: datetime | str | int | float | None = None,
+) -> None:
     """Never run Claude or Codex. Preserve trusted native IDs across public price outages."""
     cli = request["cli"]
     privacy = profile["privacy"]
     cache = cfg / f"{cli}_models_cache.json"
+    now_dt = _resolve_now_dt(now)
     models: list[str] = []
     try:
         if cli == "agy" and privacy.get("autoAgyUsageProbes"):
@@ -1534,19 +1609,22 @@ def _refresh_cli_catalogue(cfg: Path, profile: Mapping[str, Any], request: Mappi
         if models:
             _atomic_write_json_fast(cache, {
                 "schemaVersion": 1, "source": source, "home_key": key,
-                "fetched_at": _to_utc_iso(datetime.now(timezone.utc)), "models": models,
+                "fetched_at": _to_utc_iso(now_dt), "models": models,
             })
     except Exception:
         # Failed discovery must not discard working IDs or suppress independent price refresh.
         pass
-    if not profile["pricing"].get("autoFetchLiteLLM", True):
+    litellm_targets, litellm_stale = _plan_failed_task_litellm_refresh(
+        cfg, profile, cli, request.get("model"), now_dt=now_dt
+    )
+    if not litellm_targets and not litellm_stale:
         return
     lease = cfg / ".litellm_pricing_refresh.lock"
-    if not _acquire_pricing_refresh_lease(lease, datetime.now(timezone.utc)):
+    if not _acquire_pricing_refresh_lease(lease, now_dt):
         return
     try:
         targets = [(cli, m) for m in [request.get("model"), *models] if m]
-        fetch_and_merge_litellm_pricing(cfg, targets)
+        fetch_and_merge_litellm_pricing(cfg, targets, now=now_dt)
     finally:
         lease.unlink(missing_ok=True)
 
@@ -5210,6 +5288,7 @@ def _find_codex_rollout_by_sid(
     *,
     lookup_budget: dict[str, Any] | None = None,
     dir_index: dict[str, dict[str, Any]] | None = None,
+    exclude_real_path: str | None = None,
 ) -> Path | None:
     """Locate a Codex rollout file by session ID using bounded os.scandir (no open).
 
@@ -5233,11 +5312,20 @@ def _find_codex_rollout_by_sid(
             or name == target_exact
         )
 
+    def _is_excluded(fpath: Path) -> bool:
+        if not exclude_real_path:
+            return False
+        try:
+            cand_real = os.path.normcase(os.path.realpath(str(fpath)))
+        except OSError:
+            cand_real = os.path.normcase(os.path.abspath(str(fpath)))
+        return cand_real == exclude_real_path
+
     idx_key = _norm_guard_path(sessions_dir, resolve_real=False)
     cached_idx = dir_index.get(idx_key) if isinstance(dir_index, dict) else None
     if cached_idx is not None:
         for fname, fpath in cached_idx.get("files", ()):
-            if _matches_name(fname):
+            if _matches_name(fname) and not _is_excluded(fpath):
                 return fpath
         if cached_idx.get("complete"):
             return None
@@ -5285,7 +5373,7 @@ def _find_codex_rollout_by_sid(
                     ep = Path(entry.path)
                     if isinstance(dir_index, dict):
                         indexed_files.append((name, ep))
-                    if _matches_name(name):
+                    if _matches_name(name) and not _is_excluded(ep):
                         matches.append(ep)
             except OSError:
                 continue
@@ -5673,7 +5761,7 @@ def _save_task_backfill_store(state_dir: str | Path | None, doc: Mapping[str, An
         "negative": dict(doc.get("negative") or {}),
     }
     try:
-        _atomic_write_json_fast(bpath, payload)
+        _atomic_write_json_fast(bpath, payload, compact=True)
         st = bpath.stat()
         norm_p = _norm_guard_path(bpath, resolve_real=False)
         _TASK_BACKFILL_CACHE[norm_p] = (
@@ -8545,7 +8633,7 @@ def _ingest_codex_main_sessions(
         state_doc["rr_idx"] = (start_idx + max(1, processed_count)) % n_el
         state_doc["sessions"] = saved_sessions
         try:
-            _atomic_write_json_fast(cursors_path, state_doc)
+            _atomic_write_json_fast(cursors_path, state_doc, compact=True)
         except (LivePathBlockedError, OSError):
             pass
     finally:
@@ -9017,7 +9105,7 @@ def _ingest_agy_main_sessions(
         state_doc["rr_idx"] = (start_idx + max(1, processed_count)) % n_el
         state_doc["sessions"] = saved_sessions
         try:
-            _atomic_write_json_fast(cursors_path, state_doc)
+            _atomic_write_json_fast(cursors_path, state_doc, compact=True)
         except (LivePathBlockedError, OSError):
             pass
     finally:
@@ -9873,7 +9961,7 @@ def _ingest_task_sessions(
                         saved_ts.pop(old_sk, None)
                 cpath, _ = home_paths[hk_pair]
                 try:
-                    _atomic_write_json_fast(cpath, doc)
+                    _atomic_write_json_fast(cpath, doc, compact=True)
                 except (LivePathBlockedError, OSError):
                     pass
         finally:
@@ -12766,7 +12854,7 @@ def compute_usage_snapshot(
     }
 
     try:
-        _atomic_write_json_fast(snapshot_path, snapshot_payload)
+        _atomic_write_json_fast(snapshot_path, snapshot_payload, compact=True)
     except (LivePathBlockedError, OSError):
         pass
 
@@ -13608,13 +13696,13 @@ def _emit_usage_payload(
     plain_text: str | None = None,
 ) -> None:
     if as_json:
-        sys.stdout.write(json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
+        sys.stdout.write(_dump_json(payload, compact=True))
     elif plain_text is not None:
         sys.stdout.write(plain_text)
         if plain_text and not plain_text.endswith("\n"):
             sys.stdout.write("\n")
     else:
-        sys.stdout.write(json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
+        sys.stdout.write(_dump_json(payload, compact=False))
 
 
 def _load_state_for_auth(state_dir: str | Path | None) -> dict[str, Any] | None:

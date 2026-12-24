@@ -31,8 +31,19 @@
 - Broad transcript discovery runs only with `privacy.readAccountUsageFiles` enabled.
 - Timeline rate can be shown as tokens per minute or weekly quota percent per hour.
 
+**Speed**
+- Hooks load only what the current event needs, under the same import restrictions as before; a full prompt hook takes about a third of the previous time.
+- Hub commands start in about 0.1 s; starting a terminal in a card is one command and one state write instead of two.
+- Waiting for a roundtable no longer polls with write locks; it reacts to changes and deadlines.
+- State writes hold the lock for a shorter time; the interface rebuilds its data several times faster on large states.
+
+**Privacy**
+- `doctor` masks account emails and ids unless `--full` is given.
+- Reading a Codex conversation looks only in the known file's folder and the matching day folders unless `privacy.readAccountUsageFiles` is enabled.
+- A failed task downloads the public price list only when its model has no local price or the list is older than 30 days, and only with `pricing.autoFetchLiteLLM`.
+
 **Cleanup**
-- Removal deletes only files LoA can prove it owns (verified manifests, generated shims, schema-validated data); unknown or modified files are preserved and reported.
+- Removal deletes only files LoA can prove it owns (verified manifests, generated shims, schema-validated data); unknown files are preserved and reported. Your settings are kept unless you select them separately.
 - Closed roundtable archives have their own previewed purge.
 
 ## Before 0.9.3

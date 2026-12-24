@@ -1,5 +1,7 @@
+import * as crypto from "crypto";
 import * as fs from "fs";
 import * as path from "path";
+import { performance } from "perf_hooks";
 import { StringDecoder } from "string_decoder";
 import { CliKind, RoundtableIndexRecord } from "./types";
 
@@ -33,8 +35,44 @@ export interface RoundtableFullDigest {
   rounds: RoundtableRoundDigest[];
 }
 
-const CHUNK_BYTES = 256 * 1024;
-const LINES_PER_YIELD = 400;
+const CHUNK_BYTES = 64 * 1024;
+const LINES_PER_YIELD = 100;
+const SLICE_BUDGET_MS = 6;
+const MAX_WINDOW_SEC = 24 * 3600;
+const MAX_EVENT_TEXT_CHARS = 3072;
+const MAX_USER_TEXT_CHARS = 1600;
+const MAX_PARTIAL_LINE_CHARS = 8 * 1024 * 1024;
+const MAX_EVENTS_PER_FILE = 512;
+const EVENTS_PRUNE_THRESHOLD = 1024;
+const MIN_RETAINED_TURNS = 16;
+const MAX_ASKS_PER_FILE = 1024;
+const ASKS_PRUNE_THRESHOLD = 2048;
+const MIN_RETAINED_ASKS = 64;
+const TAIL_FP_BYTES = 1024;
+const HEAD_FP_BYTES = 512;
+const MAX_SESSION_META_READ_BYTES = 512 * 1024;
+const MAX_SESSION_META_LINES = 20;
+const MAX_CONCURRENT_PARSES = 2;
+const MAX_SINGLE_FILE_ENTRY_BYTES = 4 * 1024 * 1024;
+const MAX_FILE_CACHE_BYTES = 16 * 1024 * 1024;
+const MAX_FILE_ENTRIES = 128;
+const MAX_ASKS_CACHE_BYTES = 4 * 1024 * 1024;
+const MAX_ASKS_ENTRIES = 256;
+const MAX_PROGRESS_CACHE_BYTES = 4 * 1024 * 1024;
+const MAX_PROGRESS_ENTRIES = 256;
+const MAX_MARKDOWN_CACHE_BYTES = 4 * 1024 * 1024;
+const MAX_MARKDOWN_ENTRIES = 256;
+const MAX_RESOLVED_FILES_ENTRIES = 256;
+const MAX_TOTAL_CACHE_BYTES =
+  MAX_FILE_CACHE_BYTES +
+  MAX_ASKS_CACHE_BYTES +
+  MAX_PROGRESS_CACHE_BYTES +
+  MAX_MARKDOWN_CACHE_BYTES;
+
+const CODEX_UUID_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const CODEX_ROLLOUT_NAME_RE =
+  /^rollout-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-([A-Za-z0-9-]+)(?:_([A-Za-z0-9-]+))?\.jsonl$/;
 
 const WAIT_RE =
   /^(waiting|still waiting|等待|正在等待|继续等待|i'll wait|i will wait|standing by)/i;
@@ -416,6 +454,24 @@ export function extractProgressFromEvents(
   return out;
 }
 
+function extractAskTextFromUserText(rawText: string): string | null {
+  const cleaned = rawText.includes("<system-reminder>")
+    ? rawText.replace(/<system-reminder>[\s\S]*?<\/system-reminder>/g, "")
+    : rawText;
+  const compact = cleaned.replace(/\s+/g, " ").trim();
+  if (
+    !compact ||
+    compact[0] === "<" ||
+    compact[0] === "[" ||
+    compact.startsWith("This session is being") ||
+    compact.startsWith("# AGENTS") ||
+    compact.startsWith("Caveat")
+  ) {
+    return null;
+  }
+  return compact.slice(0, 90);
+}
+
 export function extractAsksFromEvents(
   events: readonly TranscriptEvent[]
 ): Array<[number, string]> {
@@ -424,21 +480,11 @@ export function extractAsksFromEvents(
     if (e.kind !== "user") {
       continue;
     }
-    const compact = e.text
-      .replace(/<system-reminder>[\s\S]*?<\/system-reminder>/g, "")
-      .replace(/\s+/g, " ")
-      .trim();
-    if (
-      !compact ||
-      compact[0] === "<" ||
-      compact[0] === "[" ||
-      compact.startsWith("This session is being") ||
-      compact.startsWith("# AGENTS") ||
-      compact.startsWith("Caveat")
-    ) {
+    const ask = extractAskTextFromUserText(e.text);
+    if (!ask) {
       continue;
     }
-    raw.push([e.time, compact.slice(0, 90)]);
+    raw.push([e.time, ask]);
   }
   raw.sort((a, b) => a[0] - b[0]);
   const seen = new Set<string>();
@@ -564,34 +610,450 @@ function normalizeDigestCli(raw: string | null | undefined): "claude" | "codex" 
   return "claude";
 }
 
+function capStoredEventText(kind: TranscriptEventKind, text: string): string {
+  if (kind === "user") {
+    if (text.length <= MAX_USER_TEXT_CHARS) {
+      return text;
+    }
+    const trimmed = text.trim();
+    if (trimmed.length <= MAX_USER_TEXT_CHARS) {
+      return trimmed;
+    }
+    // Preserve length >= 1500 so isHumanPrompt stays false for oversized user payloads.
+    return trimmed.slice(0, MAX_USER_TEXT_CHARS);
+  }
+  if (text.length <= MAX_EVENT_TEXT_CHARS) {
+    return text;
+  }
+  // Strip fenced code blocks (which extractParagraphs ignores anyway) before keeping head + tail prose.
+  const prose = text.includes("```")
+    ? text.replace(/```[\s\S]*?(?:```|$)/g, "\n\n")
+    : text;
+  if (prose.length <= MAX_EVENT_TEXT_CHARS) {
+    return prose;
+  }
+  const head = prose.slice(0, 2048);
+  let tail = prose.slice(-1024);
+  const paraBreak = tail.indexOf("\n\n");
+  if (paraBreak >= 0 && paraBreak < 512) {
+    tail = tail.slice(paraBreak + 2);
+  }
+  return `${head}\n\n${tail}`;
+}
+
+function estimateEventBytes(ev: TranscriptEvent): number {
+  return 96 + ev.text.length * 2;
+}
+
+function estimateAsksBytes(asks: ReadonlyArray<[number, string]>): number {
+  let total = 64;
+  for (const a of asks) {
+    total += 96 + a[1].length * 2;
+  }
+  return total;
+}
+
+function estimateProgressBytes(log: ReadonlyArray<[number, string]>): number {
+  let total = 64;
+  for (const item of log) {
+    total += 96 + item[1].length * 2;
+  }
+  return total;
+}
+
+function estimatePointsBytes(pts: ReadonlyArray<ScoreRoundtablePoint>): number {
+  let total = 64;
+  for (const p of pts) {
+    total += 128 + p[0].length * 2 + p[1].length * 2;
+    for (const [k, v] of Object.entries(p[2])) {
+      total += 64 + k.length * 2 + v.length * 2;
+    }
+  }
+  return total;
+}
+
+function estimateStanceBytes(stance: RoundtableStanceDigest | null): number {
+  if (!stance) {
+    return 64;
+  }
+  let total = 96 + stance.say.length * 2;
+  for (const [k, v] of Object.entries(stance.why)) {
+    total += 64 + k.length * 2 + v.length * 2;
+  }
+  return total;
+}
+
+function pruneEventsToBounds(
+  events: TranscriptEvent[],
+  maxEvents = MAX_EVENTS_PER_FILE
+): TranscriptEvent[] {
+  if (events.length === 0) {
+    return [];
+  }
+  let sorted = true;
+  for (let i = 1; i < events.length; i++) {
+    if (events[i].time < events[i - 1].time) {
+      sorted = false;
+      break;
+    }
+  }
+  if (!sorted) {
+    events.sort((a, b) => a.time - b.time);
+  }
+  const deduped: TranscriptEvent[] = [];
+  for (const e of events) {
+    const prev = deduped[deduped.length - 1];
+    if (!prev || prev.kind !== e.kind || prev.text !== e.text) {
+      deduped.push(e);
+    }
+  }
+  const n = deduped.length;
+  if (n === 0) {
+    return [];
+  }
+  const maxTime = deduped[n - 1].time;
+  const cutoff24h = maxTime - MAX_WINDOW_SEC;
+
+  // Find earliest index needed to keep the 24h window plus MIN_RETAINED_TURNS prior human turns.
+  let windowStart = n;
+  for (let i = 0; i < n; i++) {
+    if (deduped[i].time >= cutoff24h) {
+      windowStart = i;
+      break;
+    }
+  }
+  let preTurns = 0;
+  let keepFrom = windowStart;
+  for (let i = windowStart - 1; i >= 0 && preTurns < MIN_RETAINED_TURNS; i--) {
+    keepFrom = i;
+    if (deduped[i].kind === "user" && isHumanPrompt(deduped[i].text)) {
+      preTurns += 1;
+    }
+  }
+  const sliced = keepFrom > 0 ? deduped.slice(keepFrom) : deduped;
+  if (sliced.length <= maxEvents) {
+    return sliced;
+  }
+
+  // When a single window holds more than maxEvents, keep the newest tail AND guarantee
+  // at least MIN_RETAINED_TURNS recent human turns with their trailing assistant replies.
+  const keep = new Uint8Array(sliced.length);
+  const tailBudget = Math.max(64, maxEvents - MIN_RETAINED_TURNS * 2);
+  const tailStart = Math.max(0, sliced.length - tailBudget);
+  let keptCount = 0;
+  for (let i = tailStart; i < sliced.length; i++) {
+    keep[i] = 1;
+    keptCount += 1;
+  }
+
+  let humanTurnsFound = 0;
+  let needReply = true;
+  for (let i = sliced.length - 1; i >= 0 && humanTurnsFound < MIN_RETAINED_TURNS; i--) {
+    const ev = sliced[i];
+    if (ev.kind === "user") {
+      if (isHumanPrompt(ev.text)) {
+        if (!keep[i] && keptCount < maxEvents) {
+          keep[i] = 1;
+          keptCount += 1;
+        }
+        humanTurnsFound += 1;
+        needReply = true;
+      }
+    } else if (needReply) {
+      if (!keep[i] && keptCount < maxEvents) {
+        keep[i] = 1;
+        keptCount += 1;
+      }
+      needReply = false;
+    }
+  }
+
+  const out: TranscriptEvent[] = [];
+  for (let i = 0; i < sliced.length; i++) {
+    if (keep[i]) {
+      out.push(sliced[i]);
+    }
+  }
+  return out.length > maxEvents ? out.slice(-maxEvents) : out;
+}
+
+function pruneAsksList(
+  asks: Array<[number, string]>,
+  maxAsks = MAX_ASKS_PER_FILE
+): Array<[number, string]> {
+  if (asks.length === 0) {
+    return [];
+  }
+  let sorted = true;
+  for (let i = 1; i < asks.length; i++) {
+    if (asks[i][0] < asks[i - 1][0]) {
+      sorted = false;
+      break;
+    }
+  }
+  if (!sorted) {
+    asks.sort((a, b) => a[0] - b[0]);
+  }
+  const seen = new Set<string>();
+  const deduped: Array<[number, string]> = [];
+  for (const item of asks) {
+    if (seen.has(item[1])) {
+      continue;
+    }
+    seen.add(item[1]);
+    deduped.push(item);
+  }
+  if (deduped.length <= MIN_RETAINED_ASKS) {
+    return deduped;
+  }
+  const maxTime = deduped[deduped.length - 1][0];
+  const cutoff24h = maxTime - MAX_WINDOW_SEC;
+  let firstIn24h = deduped.length;
+  for (let i = 0; i < deduped.length; i++) {
+    if (deduped[i][0] >= cutoff24h) {
+      firstIn24h = i;
+      break;
+    }
+  }
+  const keepStart = Math.min(firstIn24h, Math.max(0, deduped.length - MIN_RETAINED_ASKS));
+  const retained = keepStart > 0 ? deduped.slice(keepStart) : deduped;
+  return retained.length > maxAsks ? retained.slice(-maxAsks) : retained;
+}
+
+export function matchesCodexSiblingName(
+  fileName: string,
+  sessionId: string
+): boolean {
+  const sid = String(sessionId ?? "").trim();
+  if (!sid) {
+    return false;
+  }
+  const m = CODEX_ROLLOUT_NAME_RE.exec(fileName);
+  if (!m) {
+    return false;
+  }
+  const id1 = m[1];
+  const id2 = m[2];
+  const sidLow = sid.toLowerCase();
+  if (!id2) {
+    return id1.toLowerCase() === sidLow;
+  }
+  if (id1.toLowerCase() === sidLow) {
+    return CODEX_UUID_RE.test(id2);
+  }
+  if (id2.toLowerCase() === sidLow) {
+    return CODEX_UUID_RE.test(id1);
+  }
+  return false;
+}
+
+async function verifyCodexSessionMeta(
+  filePath: string,
+  sessionId: string
+): Promise<boolean> {
+  const sid = String(sessionId ?? "").trim();
+  if (!sid) {
+    return false;
+  }
+  let fh: fs.promises.FileHandle | null = null;
+  try {
+    fh = await fs.promises.open(filePath, "r");
+    const buf = Buffer.allocUnsafe(CHUNK_BYTES);
+    const decoder = new StringDecoder("utf8");
+    let pos = 0;
+    let partial = "";
+    let linesChecked = 0;
+
+    while (
+      pos < MAX_SESSION_META_READ_BYTES &&
+      linesChecked < MAX_SESSION_META_LINES
+    ) {
+      const toRead = Math.min(CHUNK_BYTES, MAX_SESSION_META_READ_BYTES - pos);
+      const { bytesRead } = await fh.read(buf, 0, toRead, pos);
+      if (bytesRead <= 0) {
+        break;
+      }
+      pos += bytesRead;
+      const text = partial + decoder.write(buf.subarray(0, bytesRead));
+      const parts = text.split("\n");
+      partial = parts.pop() ?? "";
+      for (const rawLine of parts) {
+        const trimmed = rawLine.trim();
+        if (!trimmed) {
+          continue;
+        }
+        linesChecked += 1;
+        if (trimmed.includes("session_meta")) {
+          const matched = matchCodexSessionMetaLine(trimmed, sid);
+          if (matched !== null) {
+            return matched;
+          }
+        }
+        if (linesChecked >= MAX_SESSION_META_LINES) {
+          return false;
+        }
+      }
+    }
+    const tail = (partial + decoder.end()).trim();
+    if (tail && linesChecked < MAX_SESSION_META_LINES && tail.includes("session_meta")) {
+      return matchCodexSessionMetaLine(tail, sid) === true;
+    }
+    return false;
+  } catch {
+    return false;
+  } finally {
+    if (fh) {
+      await fh.close().catch(() => undefined);
+    }
+  }
+}
+
+function matchCodexSessionMetaLine(
+  line: string,
+  sessionId: string
+): boolean | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(line);
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return null;
+  }
+  const obj = parsed as Record<string, unknown>;
+  if (obj.type !== "session_meta") {
+    return null;
+  }
+  const payload = obj.payload;
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+    return false;
+  }
+  const pl = payload as Record<string, unknown>;
+  const rawId = typeof pl.id === "string" ? pl.id.trim() : "";
+  const rawSid = typeof pl.session_id === "string" ? pl.session_id.trim() : "";
+  if (rawId && rawSid) {
+    return rawId === sessionId && rawSid === sessionId;
+  }
+  return (rawId || rawSid) === sessionId;
+}
+
+interface FileFingerprint {
+  headFp: string;
+  tailOffset: number;
+  tailFp: string;
+}
+
+async function computeFileFingerprint(
+  fh: fs.promises.FileHandle,
+  offset: number
+): Promise<FileFingerprint> {
+  if (offset <= 0) {
+    return { headFp: "", tailOffset: 0, tailFp: "" };
+  }
+  const headLen = Math.min(offset, HEAD_FP_BYTES);
+  const headBuf = Buffer.allocUnsafe(headLen);
+  const headRes = await fh.read(headBuf, 0, headLen, 0);
+  const headFp = crypto
+    .createHash("sha256")
+    .update(headBuf.subarray(0, headRes.bytesRead))
+    .digest("hex");
+
+  const tailLen = Math.min(offset, TAIL_FP_BYTES);
+  const tailOffset = Math.max(0, offset - tailLen);
+  const tailBuf = Buffer.allocUnsafe(tailLen);
+  const tailRes = await fh.read(tailBuf, 0, tailLen, tailOffset);
+  const tailFp = crypto
+    .createHash("sha256")
+    .update(tailBuf.subarray(0, tailRes.bytesRead))
+    .digest("hex");
+
+  return { headFp, tailOffset, tailFp };
+}
+
 interface IncrementalFileState {
   resolvedPath: string;
   cli: "claude" | "codex" | "agy";
   size: number;
   mtimeMs: number;
+  ino: number;
   offset: number;
+  headFp: string;
+  tailOffset: number;
+  tailFp: string;
   partialLine: string;
+  skipLongLine: boolean;
   decoder: StringDecoder;
   committedEvents: TranscriptEvent[];
   eofTailEvents: TranscriptEvent[];
   asks: Array<[number, string]>;
+  askSeen: Set<string>;
+  eofTailAsk: [number, string] | null;
+  estimatedBytes: number;
+}
+
+function computeFileEntryBytes(entry: IncrementalFileState): number {
+  let bytes =
+    512 +
+    entry.resolvedPath.length * 2 +
+    entry.partialLine.length * 2 +
+    entry.headFp.length * 2 +
+    entry.tailFp.length * 2;
+  for (const ev of entry.committedEvents) {
+    bytes += estimateEventBytes(ev);
+  }
+  for (const ev of entry.eofTailEvents) {
+    bytes += estimateEventBytes(ev);
+  }
+  bytes += estimateAsksBytes(entry.asks);
+  for (const s of entry.askSeen) {
+    bytes += 64 + s.length * 2;
+  }
+  if (entry.eofTailAsk) {
+    bytes += 96 + entry.eofTailAsk[1].length * 2;
+  }
+  return bytes;
 }
 
 interface MarkdownCacheEntry<T> {
   size: number;
   mtimeMs: number;
+  estimatedBytes: number;
   value: T;
+}
+
+interface AsksCacheEntry {
+  asks: Array<[number, string]>;
+  estimatedBytes: number;
+}
+
+interface ProgressCacheEntry {
+  key: string;
+  log: Array<[number, string]>;
+  estimatedBytes: number;
+}
+
+export interface DigestCacheStats {
+  fileEntryCount: number;
+  fileBytes: number;
+  asksEntryCount: number;
+  asksBytes: number;
+  progressEntryCount: number;
+  progressBytes: number;
+  markdownEntryCount: number;
+  markdownBytes: number;
+  totalBytes: number;
+  maxTotalBytes: number;
+  activeParses: number;
+  maxConcurrentParses: number;
 }
 
 export class TranscriptDigestCache {
   private readonly fileEntries = new Map<string, IncrementalFileState>();
   private readonly inFlightFiles = new Map<string, Promise<void>>();
   private readonly inFlightAsks = new Map<string, Promise<void>>();
-  private readonly asksByKey = new Map<string, Array<[number, string]>>();
-  private readonly taskProgressCache = new Map<
-    string,
-    { key: string; log: Array<[number, string]> }
-  >();
+  private readonly asksByKey = new Map<string, AsksCacheEntry>();
+  private readonly taskProgressCache = new Map<string, ProgressCacheEntry>();
   private readonly pointsCache = new Map<
     string,
     MarkdownCacheEntry<ScoreRoundtablePoint[]>
@@ -604,6 +1066,12 @@ export class TranscriptDigestCache {
     string,
     { files: string[]; checkedAtMs: number }
   >();
+  private fileCacheBytes = 0;
+  private asksCacheBytes = 0;
+  private progressCacheBytes = 0;
+  private markdownCacheBytes = 0;
+  private activeParses = 0;
+  private readonly parseWaiters: Array<() => void> = [];
 
   clear(): void {
     this.fileEntries.clear();
@@ -614,6 +1082,241 @@ export class TranscriptDigestCache {
     this.pointsCache.clear();
     this.stanceCache.clear();
     this.resolvedFilesCache.clear();
+    this.fileCacheBytes = 0;
+    this.asksCacheBytes = 0;
+    this.progressCacheBytes = 0;
+    this.markdownCacheBytes = 0;
+  }
+
+  getCacheStats(): DigestCacheStats {
+    return {
+      fileEntryCount: this.fileEntries.size,
+      fileBytes: this.fileCacheBytes,
+      asksEntryCount: this.asksByKey.size,
+      asksBytes: this.asksCacheBytes,
+      progressEntryCount: this.taskProgressCache.size,
+      progressBytes: this.progressCacheBytes,
+      markdownEntryCount: this.pointsCache.size + this.stanceCache.size,
+      markdownBytes: this.markdownCacheBytes,
+      totalBytes:
+        this.fileCacheBytes +
+        this.asksCacheBytes +
+        this.progressCacheBytes +
+        this.markdownCacheBytes,
+      maxTotalBytes: MAX_TOTAL_CACHE_BYTES,
+      activeParses: this.activeParses,
+      maxConcurrentParses: MAX_CONCURRENT_PARSES,
+    };
+  }
+
+  private async acquireParseSlot(): Promise<void> {
+    if (this.activeParses < MAX_CONCURRENT_PARSES) {
+      this.activeParses += 1;
+      return;
+    }
+    await new Promise<void>((resolve) => {
+      this.parseWaiters.push(resolve);
+    });
+  }
+
+  private releaseParseSlot(): void {
+    const next = this.parseWaiters.shift();
+    if (next) {
+      next();
+    } else {
+      this.activeParses = Math.max(0, this.activeParses - 1);
+    }
+  }
+
+  private touchFileEntry(key: string, entry: IncrementalFileState): void {
+    const prev = this.fileEntries.get(key);
+    if (prev) {
+      this.fileCacheBytes -= prev.estimatedBytes;
+      this.fileEntries.delete(key);
+    }
+    // Enforce single-entry byte ceiling before storing.
+    let bytes = computeFileEntryBytes(entry);
+    while (bytes > MAX_SINGLE_FILE_ENTRY_BYTES && entry.committedEvents.length > 32) {
+      const targetLen = Math.max(32, Math.floor(entry.committedEvents.length / 2));
+      entry.committedEvents = pruneEventsToBounds(entry.committedEvents, targetLen);
+      bytes = computeFileEntryBytes(entry);
+    }
+    while (bytes > MAX_SINGLE_FILE_ENTRY_BYTES && entry.asks.length > MIN_RETAINED_ASKS) {
+      const targetAsks = Math.max(
+        MIN_RETAINED_ASKS,
+        Math.floor(entry.asks.length / 2)
+      );
+      entry.asks = entry.asks.slice(-targetAsks);
+      entry.askSeen = new Set(entry.asks.map((a) => a[1]));
+      bytes = computeFileEntryBytes(entry);
+    }
+    entry.estimatedBytes = bytes;
+    this.fileEntries.set(key, entry);
+    this.fileCacheBytes += entry.estimatedBytes;
+    this.evictFileEntriesLru(key);
+  }
+
+  private deleteFileEntry(key: string): void {
+    const prev = this.fileEntries.get(key);
+    if (prev) {
+      this.fileCacheBytes = Math.max(0, this.fileCacheBytes - prev.estimatedBytes);
+      this.fileEntries.delete(key);
+    }
+  }
+
+  private evictFileEntriesLru(protectedKey?: string): void {
+    if (
+      this.fileCacheBytes <= MAX_FILE_CACHE_BYTES &&
+      this.fileEntries.size <= MAX_FILE_ENTRIES
+    ) {
+      return;
+    }
+    for (const [k, entry] of this.fileEntries) {
+      if (
+        this.fileCacheBytes <= MAX_FILE_CACHE_BYTES &&
+        this.fileEntries.size <= MAX_FILE_ENTRIES
+      ) {
+        break;
+      }
+      if (k === protectedKey || this.inFlightFiles.has(k)) {
+        continue;
+      }
+      this.fileEntries.delete(k);
+      this.fileCacheBytes = Math.max(0, this.fileCacheBytes - entry.estimatedBytes);
+    }
+  }
+
+  private setAsksEntry(key: string, asks: Array<[number, string]>): void {
+    const prev = this.asksByKey.get(key);
+    if (prev) {
+      this.asksCacheBytes = Math.max(0, this.asksCacheBytes - prev.estimatedBytes);
+      this.asksByKey.delete(key);
+    }
+    const bounded = pruneAsksList([...asks]);
+    const estimatedBytes = estimateAsksBytes(bounded) + key.length * 2;
+    this.asksByKey.set(key, { asks: bounded, estimatedBytes });
+    this.asksCacheBytes += estimatedBytes;
+    for (const [k, entry] of this.asksByKey) {
+      if (
+        this.asksCacheBytes <= MAX_ASKS_CACHE_BYTES &&
+        this.asksByKey.size <= MAX_ASKS_ENTRIES
+      ) {
+        break;
+      }
+      if (k === key) {
+        continue;
+      }
+      this.asksByKey.delete(k);
+      this.asksCacheBytes = Math.max(0, this.asksCacheBytes - entry.estimatedBytes);
+    }
+  }
+
+  private getAsksEntry(key: string): Array<[number, string]> | undefined {
+    const hit = this.asksByKey.get(key);
+    if (!hit) {
+      return undefined;
+    }
+    this.asksByKey.delete(key);
+    this.asksByKey.set(key, hit);
+    return hit.asks;
+  }
+
+  private setProgressEntry(
+    taskId: string,
+    key: string,
+    log: Array<[number, string]>
+  ): void {
+    const prev = this.taskProgressCache.get(taskId);
+    if (prev) {
+      this.progressCacheBytes = Math.max(
+        0,
+        this.progressCacheBytes - prev.estimatedBytes
+      );
+      this.taskProgressCache.delete(taskId);
+    }
+    const bounded = log.length > MAX_EVENTS_PER_FILE ? log.slice(-MAX_EVENTS_PER_FILE) : log;
+    const estimatedBytes =
+      estimateProgressBytes(bounded) + taskId.length * 2 + key.length * 2;
+    this.taskProgressCache.set(taskId, { key, log: bounded, estimatedBytes });
+    this.progressCacheBytes += estimatedBytes;
+    for (const [k, entry] of this.taskProgressCache) {
+      if (
+        this.progressCacheBytes <= MAX_PROGRESS_CACHE_BYTES &&
+        this.taskProgressCache.size <= MAX_PROGRESS_ENTRIES
+      ) {
+        break;
+      }
+      if (k === taskId) {
+        continue;
+      }
+      this.taskProgressCache.delete(k);
+      this.progressCacheBytes = Math.max(
+        0,
+        this.progressCacheBytes - entry.estimatedBytes
+      );
+    }
+  }
+
+  private setResolvedFilesCache(
+    key: string,
+    files: string[],
+    checkedAtMs: number
+  ): void {
+    this.resolvedFilesCache.delete(key);
+    this.resolvedFilesCache.set(key, { files, checkedAtMs });
+    while (this.resolvedFilesCache.size > MAX_RESOLVED_FILES_ENTRIES) {
+      const oldest = this.resolvedFilesCache.keys().next().value;
+      if (oldest === undefined) {
+        break;
+      }
+      this.resolvedFilesCache.delete(oldest);
+    }
+  }
+
+  private evictMarkdownCachesLru(protectedKey?: string): void {
+    while (
+      this.pointsCache.size > MAX_MARKDOWN_ENTRIES ||
+      this.markdownCacheBytes > MAX_MARKDOWN_CACHE_BYTES
+    ) {
+      let evicted = false;
+      for (const [k, entry] of this.pointsCache) {
+        if (k === protectedKey) continue;
+        this.pointsCache.delete(k);
+        this.markdownCacheBytes = Math.max(
+          0,
+          this.markdownCacheBytes - entry.estimatedBytes
+        );
+        evicted = true;
+        break;
+      }
+      if (
+        !evicted ||
+        (this.pointsCache.size <= MAX_MARKDOWN_ENTRIES &&
+          this.stanceCache.size <= MAX_MARKDOWN_ENTRIES &&
+          this.markdownCacheBytes <= MAX_MARKDOWN_CACHE_BYTES)
+      ) {
+        break;
+      }
+    }
+    while (
+      this.stanceCache.size > MAX_MARKDOWN_ENTRIES ||
+      this.markdownCacheBytes > MAX_MARKDOWN_CACHE_BYTES
+    ) {
+      let evicted = false;
+      for (const [k, entry] of this.stanceCache) {
+        if (k === protectedKey) continue;
+        this.stanceCache.delete(k);
+        this.markdownCacheBytes = Math.max(
+          0,
+          this.markdownCacheBytes - entry.estimatedBytes
+        );
+        evicted = true;
+        break;
+      }
+      if (!evicted) {
+        break;
+      }
+    }
   }
 
   private fileCacheKey(cli: "claude" | "codex" | "agy", resolvedPath: string): string {
@@ -640,6 +1343,8 @@ export class TranscriptDigestCache {
     const cacheKey = `${cli}::${cleanPath.toLowerCase()}::${String(sessionId ?? "").trim()}`;
     const cached = this.resolvedFilesCache.get(cacheKey);
     if (cached && Date.now() - cached.checkedAtMs < 5000) {
+      this.resolvedFilesCache.delete(cacheKey);
+      this.resolvedFilesCache.set(cacheKey, cached);
       return cached.files;
     }
 
@@ -662,28 +1367,33 @@ export class TranscriptDigestCache {
     } else if (cli === "codex") {
       const seen = new Set<string>();
       const out: string[] = [];
+      const resolvedPrimary = path.resolve(cleanPath);
+      const primaryLow = resolvedPrimary.toLowerCase();
+      seen.add(primaryLow);
+      out.push(resolvedPrimary);
+
       const sid = String(sessionId ?? "").trim();
       if (sid) {
         const dir = path.dirname(cleanPath);
         try {
           const dirEntries = await fs.promises.readdir(dir);
           for (const name of dirEntries) {
-            if (name.endsWith(".jsonl") && name.includes(sid)) {
-              const cand = path.resolve(path.join(dir, name));
-              const low = cand.toLowerCase();
-              if (!seen.has(low)) {
-                seen.add(low);
-                out.push(cand);
-              }
+            if (!matchesCodexSiblingName(name, sid)) {
+              continue;
+            }
+            const cand = path.resolve(path.join(dir, name));
+            const low = cand.toLowerCase();
+            if (seen.has(low)) {
+              continue;
+            }
+            if (await verifyCodexSessionMeta(cand, sid)) {
+              seen.add(low);
+              out.push(cand);
             }
           }
         } catch {
           // Ignore directory read errors.
         }
-      }
-      const resolvedPrimary = path.resolve(cleanPath);
-      if (!seen.has(resolvedPrimary.toLowerCase())) {
-        out.push(resolvedPrimary);
       }
       out.sort((a, b) => a.localeCompare(b));
       files = out;
@@ -691,11 +1401,33 @@ export class TranscriptDigestCache {
       files = [cleanPath];
     }
 
-    this.resolvedFilesCache.set(cacheKey, {
-      files,
-      checkedAtMs: Date.now(),
-    });
+    this.setResolvedFilesCache(cacheKey, files, Date.now());
     return files;
+  }
+
+  private async verifyExistingFingerprint(
+    resolvedPath: string,
+    existing: IncrementalFileState
+  ): Promise<boolean> {
+    if (existing.offset === 0) {
+      return true;
+    }
+    let fh: fs.promises.FileHandle | null = null;
+    try {
+      fh = await fs.promises.open(resolvedPath, "r");
+      const fp = await computeFileFingerprint(fh, existing.offset);
+      return (
+        fp.headFp === existing.headFp &&
+        fp.tailOffset === existing.tailOffset &&
+        fp.tailFp === existing.tailFp
+      );
+    } catch {
+      return false;
+    } finally {
+      if (fh) {
+        await fh.close().catch(() => undefined);
+      }
+    }
   }
 
   private async ensureFileUpToDate(
@@ -709,11 +1441,11 @@ export class TranscriptDigestCache {
     try {
       stat = await fs.promises.stat(resolvedPath);
       if (!stat.isFile()) {
-        this.fileEntries.delete(key);
+        this.deleteFileEntry(key);
         return null;
       }
     } catch {
-      this.fileEntries.delete(key);
+      this.deleteFileEntry(key);
       return null;
     }
 
@@ -721,15 +1453,24 @@ export class TranscriptDigestCache {
     if (
       existing &&
       existing.size === stat.size &&
-      existing.mtimeMs === stat.mtimeMs
+      existing.mtimeMs === stat.mtimeMs &&
+      existing.ino === stat.ino &&
+      !this.inFlightFiles.has(key)
     ) {
-      return existing;
+      if (await this.verifyExistingFingerprint(resolvedPath, existing)) {
+        this.touchFileEntry(key, existing);
+        return existing;
+      }
     }
 
     const pending = this.inFlightFiles.get(key);
     if (pending) {
       await pending;
-      return this.fileEntries.get(key) ?? null;
+      const after = this.fileEntries.get(key) ?? null;
+      if (after) {
+        this.touchFileEntry(key, after);
+      }
+      return after;
     }
 
     const run = this.readFileIncremental(cli, resolvedPath, key, stat).finally(
@@ -742,92 +1483,222 @@ export class TranscriptDigestCache {
     return this.fileEntries.get(key) ?? null;
   }
 
+  private createFreshFileState(
+    cli: "claude" | "codex" | "agy",
+    resolvedPath: string
+  ): IncrementalFileState {
+    return {
+      resolvedPath,
+      cli,
+      size: 0,
+      mtimeMs: 0,
+      ino: 0,
+      offset: 0,
+      headFp: "",
+      tailOffset: 0,
+      tailFp: "",
+      partialLine: "",
+      skipLongLine: false,
+      decoder: new StringDecoder("utf8"),
+      committedEvents: [],
+      eofTailEvents: [],
+      asks: [],
+      askSeen: new Set<string>(),
+      eofTailAsk: null,
+      estimatedBytes: 0,
+    };
+  }
+
   private async readFileIncremental(
     cli: "claude" | "codex" | "agy",
     resolvedPath: string,
     key: string,
     stat: fs.Stats
   ): Promise<void> {
-    let entry = this.fileEntries.get(key);
-    if (!entry || stat.size < entry.offset) {
-      entry = {
-        resolvedPath,
-        cli,
-        size: 0,
-        mtimeMs: 0,
-        offset: 0,
-        partialLine: "",
-        decoder: new StringDecoder("utf8"),
-        committedEvents: [],
-        eofTailEvents: [],
-        asks: [],
-      };
-      this.fileEntries.set(key, entry);
-    }
-
-    if (stat.size === entry.offset) {
-      entry.size = stat.size;
-      entry.mtimeMs = stat.mtimeMs;
-      return;
-    }
-
+    await this.acquireParseSlot();
     let fh: fs.promises.FileHandle | null = null;
     try {
       fh = await fs.promises.open(resolvedPath, "r");
+      const liveStat = await fh.stat().catch(() => stat);
+      if (!liveStat.isFile()) {
+        this.deleteFileEntry(key);
+        return;
+      }
+
+      let entry = this.fileEntries.get(key);
+      let mustRebuild = !entry || liveStat.size < entry.offset;
+
+      if (!mustRebuild && entry) {
+        if (entry.ino !== liveStat.ino) {
+          mustRebuild = true;
+        } else if (liveStat.size === entry.offset) {
+          if (liveStat.mtimeMs !== entry.mtimeMs) {
+            mustRebuild = true;
+          } else if (entry.offset > 0) {
+            const fp = await computeFileFingerprint(fh, entry.offset);
+            if (
+              fp.headFp !== entry.headFp ||
+              fp.tailOffset !== entry.tailOffset ||
+              fp.tailFp !== entry.tailFp
+            ) {
+              mustRebuild = true;
+            } else {
+              this.touchFileEntry(key, entry);
+              return;
+            }
+          } else {
+            this.touchFileEntry(key, entry);
+            return;
+          }
+        } else if (entry.offset > 0) {
+          // File grew: verify the previously read head & tail fingerprint before appending.
+          const fp = await computeFileFingerprint(fh, entry.offset);
+          if (
+            fp.headFp !== entry.headFp ||
+            fp.tailOffset !== entry.tailOffset ||
+            fp.tailFp !== entry.tailFp
+          ) {
+            mustRebuild = true;
+          }
+        }
+      }
+
+      if (mustRebuild || !entry) {
+        entry = this.createFreshFileState(cli, resolvedPath);
+      }
+
       const buf = Buffer.allocUnsafe(CHUNK_BYTES);
       let pos = entry.offset;
+      let sliceStart = performance.now();
 
-      while (pos < stat.size) {
-        const toRead = Math.min(CHUNK_BYTES, stat.size - pos);
+      while (pos < liveStat.size) {
+        const toRead = Math.min(CHUNK_BYTES, liveStat.size - pos);
         const { bytesRead } = await fh.read(buf, 0, toRead, pos);
         if (bytesRead <= 0) {
           break;
         }
         pos += bytesRead;
         entry.offset = pos;
-        const text = entry.partialLine + entry.decoder.write(buf.subarray(0, bytesRead));
+
+        const chunkStr = entry.decoder.write(buf.subarray(0, bytesRead));
+        let text: string;
+        if (entry.skipLongLine) {
+          const nl = chunkStr.indexOf("\n");
+          if (nl === -1) {
+            if (performance.now() - sliceStart >= SLICE_BUDGET_MS) {
+              await yieldEventLoop();
+              sliceStart = performance.now();
+            }
+            continue;
+          }
+          entry.skipLongLine = false;
+          text = chunkStr.slice(nl + 1);
+        } else {
+          text = entry.partialLine + chunkStr;
+        }
+
         const parts = text.split("\n");
-        entry.partialLine = parts.pop() ?? "";
+        const nextPartial = parts.pop() ?? "";
+        if (nextPartial.length > MAX_PARTIAL_LINE_CHARS) {
+          entry.partialLine = "";
+          entry.skipLongLine = true;
+        } else {
+          entry.partialLine = nextPartial;
+        }
 
         let parsedInSlice = 0;
         for (const raw of parts) {
           const ev = parseTranscriptLine(cli, raw);
           if (ev) {
-            entry.committedEvents.push(ev);
+            if (ev.kind === "user") {
+              const askTxt = extractAskTextFromUserText(ev.text);
+              if (askTxt && !entry.askSeen.has(askTxt)) {
+                entry.askSeen.add(askTxt);
+                entry.asks.push([ev.time, askTxt]);
+                if (entry.asks.length >= ASKS_PRUNE_THRESHOLD) {
+                  entry.asks = pruneAsksList(entry.asks);
+                  entry.askSeen = new Set(entry.asks.map((a) => a[1]));
+                }
+              }
+            }
+            entry.committedEvents.push({
+              time: ev.time,
+              kind: ev.kind,
+              text: capStoredEventText(ev.kind, ev.text),
+            });
+            if (entry.committedEvents.length >= EVENTS_PRUNE_THRESHOLD) {
+              entry.committedEvents = pruneEventsToBounds(entry.committedEvents);
+            }
           }
           parsedInSlice += 1;
-          if (parsedInSlice >= LINES_PER_YIELD) {
+          if (
+            parsedInSlice >= LINES_PER_YIELD ||
+            performance.now() - sliceStart >= SLICE_BUDGET_MS
+          ) {
             parsedInSlice = 0;
             await yieldEventLoop();
+            sliceStart = performance.now();
           }
         }
-        if (pos < stat.size) {
+        if (pos < liveStat.size) {
           await yieldEventLoop();
+          sliceStart = performance.now();
         }
       }
 
-      // Speculatively parse trailing line if a file does not end with a newline.
+      // Speculatively parse trailing line if the file does not end with a newline.
       entry.eofTailEvents = [];
-      if (entry.partialLine.trim()) {
+      entry.eofTailAsk = null;
+      if (!entry.skipLongLine && entry.partialLine.trim()) {
         const tailEv = parseTranscriptLine(cli, entry.partialLine);
         if (tailEv) {
-          entry.eofTailEvents.push(tailEv);
+          if (tailEv.kind === "user") {
+            const askTxt = extractAskTextFromUserText(tailEv.text);
+            if (askTxt) {
+              entry.eofTailAsk = [tailEv.time, askTxt];
+            }
+          }
+          entry.eofTailEvents.push({
+            time: tailEv.time,
+            kind: tailEv.kind,
+            text: capStoredEventText(tailEv.kind, tailEv.text),
+          });
         }
       }
-      const allRawEvents =
-        entry.eofTailEvents.length > 0
-          ? [...entry.committedEvents, ...entry.eofTailEvents]
-          : entry.committedEvents;
-      entry.asks = extractAsksFromEvents(allRawEvents);
-      entry.size = stat.size;
-      entry.mtimeMs = stat.mtimeMs;
+
+      entry.committedEvents = pruneEventsToBounds(entry.committedEvents);
+      entry.asks = pruneAsksList(entry.asks);
+      entry.askSeen = new Set(entry.asks.map((a) => a[1]));
+
+      const endFp = await computeFileFingerprint(fh, entry.offset);
+      entry.headFp = endFp.headFp;
+      entry.tailOffset = endFp.tailOffset;
+      entry.tailFp = endFp.tailFp;
+      entry.size = liveStat.size;
+      entry.mtimeMs = liveStat.mtimeMs;
+      entry.ino = liveStat.ino;
+
+      this.touchFileEntry(key, entry);
     } catch {
-      this.fileEntries.delete(key);
+      this.deleteFileEntry(key);
     } finally {
       if (fh) {
         await fh.close().catch(() => undefined);
       }
+      this.releaseParseSlot();
     }
+  }
+
+  private getEntryEffectiveAsks(
+    entry: IncrementalFileState
+  ): Array<[number, string]> {
+    if (!entry.eofTailAsk) {
+      return entry.asks;
+    }
+    if (entry.askSeen.has(entry.eofTailAsk[1])) {
+      return entry.asks;
+    }
+    return pruneAsksList([...entry.asks, entry.eofTailAsk]);
   }
 
   private async readCombinedEvents(
@@ -840,22 +1711,31 @@ export class TranscriptDigestCache {
       return { events: [], asks: [], sig: "" };
     }
     const rawEvents: TranscriptEvent[] = [];
+    const rawAsks: Array<[number, string]> = [];
     const sigParts: string[] = [];
     for (const f of files) {
       const entry = await this.ensureFileUpToDate(cli, f);
       if (!entry) {
         continue;
       }
-      sigParts.push(`${entry.resolvedPath}:${entry.size}:${entry.mtimeMs}`);
+      sigParts.push(
+        `${entry.resolvedPath}:${entry.size}:${entry.mtimeMs}:${entry.tailFp.slice(0, 12)}`
+      );
       for (const ev of entry.committedEvents) {
         rawEvents.push(ev);
       }
       for (const ev of entry.eofTailEvents) {
         rawEvents.push(ev);
       }
+      for (const a of entry.asks) {
+        rawAsks.push(a);
+      }
+      if (entry.eofTailAsk) {
+        rawAsks.push(entry.eofTailAsk);
+      }
     }
     const normalized = normalizeTranscriptEvents(rawEvents);
-    const asks = extractAsksFromEvents(normalized);
+    const asks = pruneAsksList(rawAsks);
     return { events: normalized, asks, sig: sigParts.join("|") };
   }
 
@@ -870,14 +1750,19 @@ export class TranscriptDigestCache {
     }
     const normCli = normalizeDigestCli(cli);
     const key = this.asksCacheKey(normCli, cleanPath, sessionId);
-    const direct = this.asksByKey.get(key);
+    const direct = this.getAsksEntry(key);
     if (direct) {
       return direct;
     }
     // Check single-file entry when no combined entry has been populated yet.
     const resolved = path.resolve(cleanPath);
-    const single = this.fileEntries.get(this.fileCacheKey(normCli, resolved));
-    return single ? single.asks : [];
+    const fkey = this.fileCacheKey(normCli, resolved);
+    const single = this.fileEntries.get(fkey);
+    if (single) {
+      this.touchFileEntry(fkey, single);
+      return this.getEntryEffectiveAsks(single);
+    }
+    return [];
   }
 
   scheduleAsksLoad(
@@ -895,7 +1780,7 @@ export class TranscriptDigestCache {
     if (this.inFlightAsks.has(key)) {
       return;
     }
-    const prevAsks = this.asksByKey.get(key);
+    const prevAsks = this.asksByKey.get(key)?.asks;
     const run = (async () => {
       try {
         const res = await this.readCombinedEvents(normCli, cleanPath, sessionId);
@@ -907,7 +1792,7 @@ export class TranscriptDigestCache {
               res.asks[res.asks.length - 1]?.[0] ||
               prevAsks[prevAsks.length - 1]?.[1] !==
                 res.asks[res.asks.length - 1]?.[1]));
-        this.asksByKey.set(key, res.asks);
+        this.setAsksEntry(key, res.asks);
         if (changed && onReady) {
           onReady();
         }
@@ -939,7 +1824,7 @@ export class TranscriptDigestCache {
         cleanPath,
         sessionId
       );
-      this.asksByKey.set(this.asksCacheKey(normCli, cleanPath, sessionId), asks);
+      this.setAsksEntry(this.asksCacheKey(normCli, cleanPath, sessionId), asks);
       return extractTalkFromEvents(events, t0, nowSec, before);
     } catch {
       return [];
@@ -947,7 +1832,13 @@ export class TranscriptDigestCache {
   }
 
   getCachedTaskProgress(taskId: string): Array<[number, string]> | undefined {
-    return this.taskProgressCache.get(taskId)?.log;
+    const hit = this.taskProgressCache.get(taskId);
+    if (!hit) {
+      return undefined;
+    }
+    this.taskProgressCache.delete(taskId);
+    this.taskProgressCache.set(taskId, hit);
+    return hit.log;
   }
 
   async getTaskProgress(
@@ -972,11 +1863,13 @@ export class TranscriptDigestCache {
       const cacheKey = `${sig}::${st}::${en}`;
       const cached = this.taskProgressCache.get(taskId);
       if (cached && cached.key === cacheKey) {
+        this.taskProgressCache.delete(taskId);
+        this.taskProgressCache.set(taskId, cached);
         return cached.log;
       }
       const log = extractProgressFromEvents(events, st, en);
       if (taskId) {
-        this.taskProgressCache.set(taskId, { key: cacheKey, log });
+        this.setProgressEntry(taskId, cacheKey, log);
       }
       return log;
     } catch {
@@ -1001,15 +1894,28 @@ export class TranscriptDigestCache {
       const cacheKey = `${resolved.toLowerCase()}::${(participantsOrder ?? ["claude", "codex", "agy"]).join(",")}`;
       const prev = this.pointsCache.get(cacheKey);
       if (prev && prev.size === stat.size && prev.mtimeMs === stat.mtimeMs) {
+        this.pointsCache.delete(cacheKey);
+        this.pointsCache.set(cacheKey, prev);
         return prev.value;
       }
       const md = await fs.promises.readFile(resolved, "utf8");
       const pts = parseRoundtablePoints(md, participantsOrder);
+      if (prev) {
+        this.markdownCacheBytes = Math.max(
+          0,
+          this.markdownCacheBytes - prev.estimatedBytes
+        );
+        this.pointsCache.delete(cacheKey);
+      }
+      const estimatedBytes = estimatePointsBytes(pts) + cacheKey.length * 2;
       this.pointsCache.set(cacheKey, {
         size: stat.size,
         mtimeMs: stat.mtimeMs,
+        estimatedBytes,
         value: pts,
       });
+      this.markdownCacheBytes += estimatedBytes;
+      this.evictMarkdownCachesLru(cacheKey);
       return pts;
     } catch {
       return [];
@@ -1025,7 +1931,13 @@ export class TranscriptDigestCache {
       return undefined;
     }
     const cacheKey = `${path.resolve(cleanPath).toLowerCase()}::${(participantsOrder ?? ["claude", "codex", "agy"]).join(",")}`;
-    return this.pointsCache.get(cacheKey)?.value;
+    const hit = this.pointsCache.get(cacheKey);
+    if (!hit) {
+      return undefined;
+    }
+    this.pointsCache.delete(cacheKey);
+    this.pointsCache.set(cacheKey, hit);
+    return hit.value;
   }
 
   async getRoundtableStance(
@@ -1044,15 +1956,28 @@ export class TranscriptDigestCache {
       const key = resolved.toLowerCase();
       const prev = this.stanceCache.get(key);
       if (prev && prev.size === stat.size && prev.mtimeMs === stat.mtimeMs) {
+        this.stanceCache.delete(key);
+        this.stanceCache.set(key, prev);
         return prev.value;
       }
       const md = await fs.promises.readFile(resolved, "utf8");
       const stance = parseRoundtableStance(md);
+      if (prev) {
+        this.markdownCacheBytes = Math.max(
+          0,
+          this.markdownCacheBytes - prev.estimatedBytes
+        );
+        this.stanceCache.delete(key);
+      }
+      const estimatedBytes = estimateStanceBytes(stance) + key.length * 2;
       this.stanceCache.set(key, {
         size: stat.size,
         mtimeMs: stat.mtimeMs,
+        estimatedBytes,
         value: stance,
       });
+      this.markdownCacheBytes += estimatedBytes;
+      this.evictMarkdownCachesLru(key);
       return stance;
     } catch {
       return null;
@@ -1066,7 +1991,14 @@ export class TranscriptDigestCache {
     if (!cleanPath) {
       return undefined;
     }
-    return this.stanceCache.get(path.resolve(cleanPath).toLowerCase())?.value;
+    const key = path.resolve(cleanPath).toLowerCase();
+    const hit = this.stanceCache.get(key);
+    if (!hit) {
+      return undefined;
+    }
+    this.stanceCache.delete(key);
+    this.stanceCache.set(key, hit);
+    return hit.value;
   }
 
   async getRoundtableDigest(

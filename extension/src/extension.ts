@@ -36,6 +36,7 @@ import {
 } from "./terminalManager";
 import {
   BatchRecord,
+  CleanupCategory,
   CliKind,
   CoreCompatibilityStatus,
   FlashWindowResult,
@@ -720,7 +721,7 @@ export function activate(
     }
 
     sidebarProvider.refresh(activeTargetKey);
-    // Section 17.1: coalesce ordinary state/task/unread/roster invalidations through scheduleRefresh()
+    // Coalesce ordinary state/task/unread/roster invalidations through scheduleRefresh()
     monitorPanel.scheduleRefresh();
     notificationManager.updateFromState(snap.state, activeTargetKey, {
       allowPopups,
@@ -1742,7 +1743,7 @@ export function activate(
       }) => {
         const bundledSkillsDir = path.join(context.extensionPath, "skills");
         const sourceDir = opts?.source?.trim() || bundledSkillsDir;
-        // R4 + Phase C: Always preview exact resolved destination & inventory before confirming;
+        // Always preview exact resolved destination & inventory before confirming;
         // install missing templates only (never auto-overwrite existing user files).
         const plan = (await hubClient.skillsInstall({
           dest: opts?.dest,
@@ -2029,9 +2030,7 @@ export function activate(
     vscode.commands.registerCommand(
       "lordOfAgent.cleanupIntegrations",
       async (opts?: {
-        items?: Array<
-          "hooks" | "statusline" | "skills" | "runtime" | "data" | "roundtables"
-        >;
+        items?: Array<CleanupCategory>;
         configDir?: string;
         runtimeDir?: string;
         stateDir?: string;
@@ -2050,7 +2049,7 @@ export function activate(
           return inv;
         }
         const catLabels: Record<
-          "hooks" | "statusline" | "skills" | "runtime" | "data" | "roundtables",
+          CleanupCategory,
           { label: string; desc: string; defaultPick: boolean }
         > = {
           hooks: {
@@ -2074,8 +2073,13 @@ export function activate(
             defaultPick: true,
           },
           data: {
-            label: "LoA 自有配置与状态文件（不含 roundtables/、tasks/ 或未知文件）",
-            desc: "逐文件校验归属后移除配置、备份、收件箱与用量缓存；保留 state/roundtables/ 及第三方文件",
+            label: "LoA 状态与缓存数据（保留个人设置、roundtables/、tasks/ 与未知文件）",
+            desc: "逐文件校验归属后移除状态、收件箱与用量缓存；保留个人设置、state/roundtables/、tasks/ 及第三方文件",
+            defaultPick: false,
+          },
+          config: {
+            label: "个人设置",
+            desc: "移除 profile、roster、policy、pricing 及其备份文件（默认保留，按归属校验移除）",
             defaultPick: false,
           },
           roundtables: {
@@ -2087,9 +2091,15 @@ export function activate(
 
         let selectedItems = opts?.items;
         if (!selectedItems || selectedItems.length === 0) {
-          const allCats: Array<
-            "hooks" | "statusline" | "skills" | "runtime" | "data" | "roundtables"
-          > = ["hooks", "statusline", "skills", "runtime", "data", "roundtables"];
+          const allCats: Array<CleanupCategory> = [
+            "hooks",
+            "statusline",
+            "skills",
+            "runtime",
+            "data",
+            "config",
+            "roundtables",
+          ];
           const qpItems = allCats.map((cat) => {
             const meta = catLabels[cat];
             const info = inv.categories[cat];
@@ -2120,7 +2130,7 @@ export function activate(
           selectedItems = picked.map((p) => p.category);
         }
 
-        // F2: ALWAYS display every resolved target and require explicit human confirmation,
+        // Always display every resolved target and require explicit human confirmation,
         // even when opts.items is supplied programmatically (except pure dryRun).
         if (!opts?.dryRun) {
           const resolvedLines: string[] = [];
@@ -2160,7 +2170,10 @@ export function activate(
               ? ["⚠️ 检测到当前仍有后台任务运行中，请确认不会中断正在运行的任务。"]
               : []),
             ...(selectedItems.includes("data")
-              ? ["⚠️ 已勾选「LoA 自有配置与状态文件」：仅删除通过归属校验的文件，state/roundtables/、tasks/ 及未知文件保持原样。"]
+              ? ["⚠️ 已勾选「LoA 状态与缓存数据」：仅删除通过归属校验的状态与缓存文件，个人设置、state/roundtables/、tasks/ 及未知文件保持原样。"]
+              : []),
+            ...(selectedItems.includes("config")
+              ? ["⚠️ 已勾选「个人设置」：将删除 profile、roster、policy、pricing 及其备份文件，未知文件保持原样。"]
               : []),
             ...(selectedItems.includes("roundtables")
               ? ["⚠️ 已勾选「Roundtable 存档」：将删除已结束议程的 charter/packet/回答等已验证文件，进行中议程与未知/改动文件将保留。"]

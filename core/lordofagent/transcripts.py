@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import date, datetime, timedelta, timezone
 import hashlib
 import json
 import os
@@ -92,9 +93,11 @@ class TranscriptTurnList(list):
         turns: list[VisibleTurn] | None = None,
         *,
         compact_boundaries: list[str] | None = None,
+        earlier_history_missing: bool = False,
     ) -> None:
         super().__init__(turns or [])
         self.compact_boundaries: list[str] = list(compact_boundaries or [])
+        self.earlier_history_missing: bool = bool(earlier_history_missing)
 
     @property
     def turn_fingerprints(self) -> list[str]:
@@ -554,7 +557,187 @@ def _matches_codex_thread_filename(path: Path, thread_id: str) -> bool:
     )
 
 
-def _find_codex_ancestor_file(current_path: Path, thread_id: str) -> Path | None:
+_UUIDV7_RE = re.compile(
+    r"^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+)
+
+
+def read_account_usage_files_enabled(
+    config_dir: str | Path | None = None,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> bool:
+    """Return True iff profile.privacy.readAccountUsageFiles is enabled (fail-closed False).
+
+    Never reads the live OS known-folder config in test mode when no explicit config_dir
+    or LORDOFAGENT_CONFIG_DIR is provided.
+    """
+    em = os.environ if env is None else env
+    explicit_cfg = (
+        str(config_dir).strip()
+        if config_dir is not None and str(config_dir).strip()
+        else ""
+    )
+    if not explicit_cfg:
+        for k, v in em.items():
+            if k.upper() == "LORDOFAGENT_CONFIG_DIR" and str(v).strip():
+                explicit_cfg = str(v).strip()
+                break
+    if not explicit_cfg:
+        for k, v in em.items():
+            if k.upper() in ("LORDOFAGENT_TEST_MODE", "LOA_TEST_HARNESS"):
+                if str(v).strip().lower() in ("1", "true", "yes", "on"):
+                    return False
+    try:
+        from .config import load_config_bundle
+
+        bundle = load_config_bundle(config_dir=explicit_cfg or None)
+        priv = (bundle.get("profile") or {}).get("privacy")
+        return bool(isinstance(priv, Mapping) and priv.get("readAccountUsageFiles", False))
+    except Exception:
+        return False
+
+
+def _codex_uuidv7_utc_date(thread_id: str) -> date | None:
+    """Extract the UTC calendar date embedded in a UUIDv7 thread ID, or None."""
+    clean = thread_id.strip().lower() if isinstance(thread_id, str) else ""
+    if not _UUIDV7_RE.match(clean):
+        return None
+    hex_digits = clean.replace("-", "")
+    ts_ms = int(hex_digits[:12], 16)
+    # Sanity range: 2000-01-01 .. 2150-01-01 UTC
+    if ts_ms < 946684800000 or ts_ms > 5680281600000:
+        return None
+    try:
+        return datetime.fromtimestamp(ts_ms / 1000.0, tz=timezone.utc).date()
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
+def _scan_dir_for_codex_thread(
+    directory: Path,
+    clean_tid: str,
+    *,
+    exclude_real_path: str | None = None,
+) -> Path | None:
+    """Scan direct regular files inside one directory (non-recursive) for clean_tid."""
+    if not directory.is_dir():
+        return None
+    valid: list[Path] = []
+    try:
+        with os.scandir(directory) as it:
+            for entry in it:
+                try:
+                    if not entry.is_file(follow_symlinks=True):
+                        continue
+                except OSError:
+                    continue
+                if clean_tid not in entry.name or not entry.name.lower().endswith(".jsonl"):
+                    continue
+                cand = Path(entry.path)
+                if not _matches_codex_thread_filename(cand, clean_tid):
+                    continue
+                if exclude_real_path:
+                    try:
+                        cand_real = os.path.normcase(os.path.realpath(str(cand)))
+                    except OSError:
+                        cand_real = os.path.normcase(os.path.abspath(str(cand)))
+                    if cand_real == exclude_real_path:
+                        continue
+                valid.append(cand)
+    except OSError:
+        return None
+    if not valid:
+        return None
+    valid.sort(key=lambda p: str(p))
+    return valid[0]
+
+
+def find_codex_rollout_in_day_folders(
+    sessions_dir: Path,
+    thread_id: str,
+    *,
+    exclude_real_path: str | None = None,
+    skip_dirs: set[str] | None = None,
+) -> Path | None:
+    """Look up a Codex rollout file ONLY in the UUIDv7 timestamp day folders (±1 day). No recursion."""
+    clean_tid = thread_id.strip() if isinstance(thread_id, str) else ""
+    if (
+        not clean_tid
+        or "/" in clean_tid
+        or "\\" in clean_tid
+        or ".." in clean_tid
+        or "\x00" in clean_tid
+    ):
+        return None
+    utc_day = _codex_uuidv7_utc_date(clean_tid)
+    if utc_day is None or not sessions_dir.is_dir():
+        return None
+    for delta_days in (0, -1, 1):
+        day = utc_day + timedelta(days=delta_days)
+        day_dir = sessions_dir / f"{day.year:04d}" / f"{day.month:02d}" / f"{day.day:02d}"
+        if skip_dirs is not None:
+            dk = os.path.normcase(os.path.abspath(str(day_dir)))
+            if dk in skip_dirs:
+                continue
+        hit = _scan_dir_for_codex_thread(
+            day_dir, clean_tid, exclude_real_path=exclude_real_path
+        )
+        if hit is not None:
+            return hit
+    return None
+
+
+def _derive_codex_date_roots(current_path: Path, stop_roots: set[str]) -> list[Path]:
+    """Derive candidate YYYY/MM/DD root directories from current_path without listing any directory."""
+    roots: list[Path] = []
+    seen: set[str] = set()
+
+    def _add(p: Path) -> None:
+        if p == p.parent:
+            return
+        try:
+            real_k = os.path.normcase(os.path.realpath(str(p)))
+        except OSError:
+            real_k = os.path.normcase(os.path.abspath(str(p)))
+        if real_k in stop_roots or real_k in seen:
+            return
+        seen.add(real_k)
+        roots.append(p)
+
+    parents = list(current_path.parents)
+    # Match .../YYYY/MM/DD/<file>.jsonl layout lexically without touching disk
+    if (
+        len(parents) >= 4
+        and len(parents[0].name) == 2 and parents[0].name.isdigit()
+        and len(parents[1].name) == 2 and parents[1].name.isdigit()
+        and len(parents[2].name) == 4 and parents[2].name.isdigit()
+    ):
+        _add(parents[3])
+
+    for anc in parents[:4]:
+        if anc == anc.parent:
+            break
+        try:
+            anc_real = os.path.normcase(os.path.realpath(str(anc)))
+        except OSError:
+            break
+        if anc_real in stop_roots:
+            break
+        if anc.name.lower() == "sessions":
+            _add(anc)
+            break
+
+    return roots
+
+
+def _find_codex_ancestor_file(
+    current_path: Path,
+    thread_id: str,
+    *,
+    allow_recursive_search: bool = False,
+    lookup_budget: dict[str, Any] | None = None,
+) -> Path | None:
     clean_tid = thread_id.strip() if isinstance(thread_id, str) else ""
     if (
         not clean_tid
@@ -570,35 +753,54 @@ def _find_codex_ancestor_file(current_path: Path, thread_id: str) -> Path | None
     except OSError:
         cur_real = os.path.normcase(os.path.abspath(str(current_path)))
 
-    def _pick_from(candidates: Sequence[Path]) -> Path | None:
-        valid: list[Path] = []
-        for cand in candidates:
-            if not cand.is_file() or not _matches_codex_thread_filename(cand, clean_tid):
-                continue
-            try:
-                cand_real = os.path.normcase(os.path.realpath(str(cand)))
-            except OSError:
-                cand_real = os.path.normcase(os.path.abspath(str(cand)))
-            if cand_real != cur_real:
-                valid.append(cand)
-        if not valid:
-            return None
-        valid.sort(key=lambda p: str(p))
-        return valid[0]
-
+    # 1. Always check the known file's own folder (non-recursive).
     parent = current_path.parent
-    if parent.is_dir():
-        try:
-            hit = _pick_from(list(parent.glob(f"*{clean_tid}*.jsonl")))
-            if hit is not None:
-                return hit
-        except OSError:
-            pass
+    checked_dirs: set[str] = {os.path.normcase(os.path.abspath(str(parent)))}
+    hit = _scan_dir_for_codex_thread(parent, clean_tid, exclude_real_path=cur_real)
+    if hit is not None:
+        return hit
 
     stop_roots = {
         os.path.normcase(os.path.realpath(str(Path(tempfile.gettempdir())))),
         os.path.normcase(os.path.realpath(str(Path.home()))),
     }
+
+    # 2. Check ONLY the ancestor UUIDv7 timestamp day folders (±1 day for time zones). No recursion.
+    date_roots = _derive_codex_date_roots(current_path, stop_roots)
+    for root_dir in date_roots:
+        hit = find_codex_rollout_in_day_folders(
+            root_dir,
+            clean_tid,
+            exclude_real_path=cur_real,
+            skip_dirs=checked_dirs,
+        )
+        if hit is not None:
+            return hit
+
+    # 3. Recursive search stays strictly opt-in (privacy.readAccountUsageFiles) with discovery budget.
+    if not allow_recursive_search:
+        return None
+
+    from .usage import _find_codex_rollout_by_sid, _new_lookup_budget
+
+    budget = lookup_budget if lookup_budget is not None else _new_lookup_budget(non_blocking=True)
+    recursive_roots: list[Path] = []
+    seen_roots: set[str] = set()
+
+    def _add_rec_root(p: Path) -> None:
+        if not p.is_dir():
+            return
+        try:
+            rk = os.path.normcase(os.path.realpath(str(p)))
+        except OSError:
+            rk = os.path.normcase(os.path.abspath(str(p)))
+        if rk in stop_roots or rk in seen_roots:
+            return
+        seen_roots.add(rk)
+        recursive_roots.append(p)
+
+    for root_dir in date_roots:
+        _add_rec_root(root_dir)
 
     for anc in list(current_path.parents)[1:5]:
         try:
@@ -608,47 +810,36 @@ def _find_codex_ancestor_file(current_path: Path, thread_id: str) -> Path | None
         if anc == anc.parent or anc_real in stop_roots:
             break
         if anc.name.lower() == "sessions":
-            try:
-                hit = _pick_from(list(anc.rglob(f"*{clean_tid}*.jsonl")))
-                if hit is not None:
-                    return hit
-            except OSError:
-                pass
+            _add_rec_root(anc)
             break
         sessions_sub = anc / "sessions"
         if sessions_sub.is_dir():
-            try:
-                hit = _pick_from(list(sessions_sub.rglob(f"*{clean_tid}*.jsonl")))
-                if hit is not None:
-                    return hit
-            except OSError:
-                pass
+            _add_rec_root(sessions_sub)
         try:
-            hit = _pick_from(list(anc.glob(f"*{clean_tid}*.jsonl")))
-            if hit is not None:
-                return hit
-            # Inside isolated date trees (e.g. tmp/2026/12/16 + tmp/2026/12/19) search within anc
             has_date_sub = any(
                 child.is_dir() and child.name.isdigit() and len(child.name) == 4
                 for child in anc.iterdir()
             )
             if has_date_sub:
-                hit = _pick_from(list(anc.rglob(f"*{clean_tid}*.jsonl")))
-                if hit is not None:
-                    return hit
+                _add_rec_root(anc)
         except OSError:
             pass
 
     env_codex_home = os.environ.get("CODEX_HOME", "").strip()
     if env_codex_home:
-        sessions_dir = Path(os.path.expanduser(env_codex_home)) / "sessions"
-        if sessions_dir.is_dir():
-            try:
-                hit = _pick_from(list(sessions_dir.rglob(f"*{clean_tid}*.jsonl")))
-                if hit is not None:
-                    return hit
-            except OSError:
-                pass
+        _add_rec_root(Path(os.path.expanduser(env_codex_home)) / "sessions")
+
+    for rroot in recursive_roots:
+        if budget.get("exhausted"):
+            break
+        hit = _find_codex_rollout_by_sid(
+            rroot,
+            clean_tid,
+            lookup_budget=budget,
+            exclude_real_path=cur_real,
+        )
+        if hit is not None:
+            return hit
 
     return None
 
@@ -672,8 +863,13 @@ def _load_codex_ancestor_sliced(
     end_byte_offset: Any,
     depth: int,
     seen: set[str],
+    allow_recursive_search: bool = False,
+    lookup_budget: dict[str, Any] | None = None,
+    status_out: dict[str, Any] | None = None,
 ) -> list[tuple[bool, int, dict[str, Any]]]:
     if depth >= 32 or not path.exists():
+        if status_out is not None:
+            status_out["earlier_history_missing"] = True
         return []
     try:
         real_p = os.path.normcase(os.path.realpath(str(path)))
@@ -686,6 +882,8 @@ def _load_codex_ancestor_sliced(
     try:
         own_entries = _iter_codex_records_with_offsets(path)
     except OSError:
+        if status_out is not None:
+            status_out["earlier_history_missing"] = True
         return []
 
     end_ord = (
@@ -698,7 +896,12 @@ def _load_codex_ancestor_sliced(
     earlier_records: list[tuple[bool, int, dict[str, Any]]] = []
     hb = _extract_codex_history_base(own_entries)
     if isinstance(hb, dict) and isinstance(hb.get("thread_id"), str):
-        parent_path = _find_codex_ancestor_file(path, hb["thread_id"])
+        parent_path = _find_codex_ancestor_file(
+            path,
+            hb["thread_id"],
+            allow_recursive_search=allow_recursive_search,
+            lookup_budget=lookup_budget,
+        )
         if parent_path is not None:
             earlier_records = _load_codex_ancestor_sliced(
                 parent_path,
@@ -706,6 +909,9 @@ def _load_codex_ancestor_sliced(
                 end_byte_offset=hb.get("end_byte_offset"),
                 depth=depth + 1,
                 seen=seen,
+                allow_recursive_search=allow_recursive_search,
+                lookup_budget=lookup_budget,
+                status_out=status_out,
             )
             if end_ord is not None:
                 earlier_records = [
@@ -714,6 +920,8 @@ def _load_codex_ancestor_sliced(
                     if type(item[2].get("ordinal")) is not int
                     or item[2]["ordinal"] < end_ord
                 ]
+        elif status_out is not None:
+            status_out["earlier_history_missing"] = True
 
     has_ordinals = any(type(rec.get("ordinal")) is int for _, _, rec in own_entries)
     own_sliced: list[tuple[bool, int, dict[str, Any]]] = []
@@ -736,6 +944,10 @@ def _load_codex_ancestor_sliced(
 
 def _resolve_codex_active_records(
     path: Path,
+    *,
+    allow_recursive_search: bool = False,
+    lookup_budget: dict[str, Any] | None = None,
+    status_out: dict[str, Any] | None = None,
 ) -> list[tuple[bool, int, dict[str, Any]]]:
     """Load Codex active records tagged as (is_terminal_segment, line_no, rec)."""
     own_entries = _iter_codex_records_with_offsets(path)
@@ -748,7 +960,12 @@ def _resolve_codex_active_records(
     ancestor_records: list[tuple[bool, int, dict[str, Any]]] = []
     hb = _extract_codex_history_base(own_entries)
     if isinstance(hb, dict) and isinstance(hb.get("thread_id"), str):
-        anc_path = _find_codex_ancestor_file(path, hb["thread_id"])
+        anc_path = _find_codex_ancestor_file(
+            path,
+            hb["thread_id"],
+            allow_recursive_search=allow_recursive_search,
+            lookup_budget=lookup_budget,
+        )
         if anc_path is not None:
             ancestor_records = _load_codex_ancestor_sliced(
                 anc_path,
@@ -756,7 +973,12 @@ def _resolve_codex_active_records(
                 end_byte_offset=hb.get("end_byte_offset"),
                 depth=1,
                 seen=seen,
+                allow_recursive_search=allow_recursive_search,
+                lookup_budget=lookup_budget,
+                status_out=status_out,
             )
+        elif status_out is not None:
+            status_out["earlier_history_missing"] = True
 
     terminal_records = [(True, ln, rec) for ln, _, rec in own_entries]
     return ancestor_records + terminal_records
@@ -895,10 +1117,23 @@ def _parse_codex_records(
     return TranscriptTurnList(turns)
 
 
-def read_codex_transcript(path: str | Path) -> TranscriptTurnList:
+def read_codex_transcript(
+    path: str | Path,
+    *,
+    allow_recursive_search: bool = False,
+    lookup_budget: dict[str, Any] | None = None,
+) -> TranscriptTurnList:
     """Read visible turns from a Codex rollout JSONL file (resolving history_base segments)."""
-    active_tagged = _resolve_codex_active_records(Path(path))
-    return _parse_codex_records([(ln, rec) for _, ln, rec in active_tagged])
+    status: dict[str, Any] = {"earlier_history_missing": False}
+    active_tagged = _resolve_codex_active_records(
+        Path(path),
+        allow_recursive_search=allow_recursive_search,
+        lookup_budget=lookup_budget,
+        status_out=status,
+    )
+    turns = _parse_codex_records([(ln, rec) for _, ln, rec in active_tagged])
+    turns.earlier_history_missing = bool(status["earlier_history_missing"])
+    return turns
 
 
 def _resolve_agy_path(path: str | Path) -> Path:
@@ -1023,7 +1258,13 @@ def read_agy_transcript(path: str | Path) -> TranscriptTurnList:
     return _parse_agy_records(_iter_jsonl_records(resolved))
 
 
-def read_transcript(cli: str, path: str | Path) -> TranscriptTurnList:
+def read_transcript(
+    cli: str,
+    path: str | Path,
+    *,
+    allow_recursive_search: bool = False,
+    lookup_budget: dict[str, Any] | None = None,
+) -> TranscriptTurnList:
     """Dispatch transcript reading to the appropriate CLI reader."""
     validate_cli(cli)
     from .state import record_perf_counter
@@ -1038,7 +1279,11 @@ def read_transcript(cli: str, path: str | Path) -> TranscriptTurnList:
     if cli == "claude":
         return read_claude_transcript(path)
     if cli == "codex":
-        return read_codex_transcript(path)
+        return read_codex_transcript(
+            path,
+            allow_recursive_search=allow_recursive_search,
+            lookup_budget=lookup_budget,
+        )
     return read_agy_transcript(path)
 
 
@@ -1711,6 +1956,7 @@ def format_read_structured(
         "has_more": has_more,
         "next_offset": next_offset,
         "turns_included": [item["turn"] for item in out_turns],
+        "earlier_history_missing": bool(getattr(turns, "earlier_history_missing", False)),
     }
 
 
@@ -1759,6 +2005,7 @@ def format_read_output(
         "has_more": has_more,
         "next_offset": next_offset,
         "turns_included": [t.turn for t in filtered],
+        "earlier_history_missing": bool(getattr(turns, "earlier_history_missing", False)),
     }
 
 

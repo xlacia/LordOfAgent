@@ -154,14 +154,74 @@ function stripClaudeAndHubEnv(baseEnv) {
   return cleanEnv;
 }
 
-function findSessionRollout(codexHome, sessionId) {
+function extractUuidV7UtcMs(sessionId) {
+  if (typeof sessionId !== "string") return null;
+  const clean = sessionId.trim().toLowerCase();
+  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(clean)) {
+    return null;
+  }
+  const ms = Number.parseInt(clean.replace(/-/g, "").slice(0, 12), 16);
+  if (!Number.isFinite(ms) || ms < 946684800000 || ms > 5680281600000) {
+    return null;
+  }
+  return ms;
+}
+
+function scanSingleSessionDayDir(dayDir, suffix) {
+  let entries;
+  try {
+    entries = fs.readdirSync(dayDir, { withFileTypes: true });
+  } catch {
+    return null;
+  }
+  entries.sort((a, b) => a.name.localeCompare(b.name));
+  for (const entry of entries) {
+    if (entry.isFile() && entry.name.endsWith(suffix)) {
+      return path.join(dayDir, entry.name);
+    }
+  }
+  return null;
+}
+
+function findSessionRollout(codexHome, sessionId, opts = {}) {
   if (!codexHome || !sessionId) return null;
   const sessionsRoot = path.join(codexHome, "sessions");
   if (!fs.existsSync(sessionsRoot)) return null;
   const suffix = `-${sessionId}.jsonl`;
+
+  // 1. Non-recursive lookup in UUIDv7 timestamp day folders (±1 day) or fallback run-start day folders (±1 day).
+  const candidateBaseMs = [];
+  const v7Ms = extractUuidV7UtcMs(sessionId);
+  if (v7Ms !== null) candidateBaseMs.push(v7Ms);
+  if (Number.isFinite(opts?.fallbackTimestampMs)) {
+    candidateBaseMs.push(Number(opts.fallbackTimestampMs));
+  }
+  const checkedDayDirs = new Set();
+  for (const baseMs of candidateBaseMs) {
+    for (const deltaDays of [0, -1, 1]) {
+      const d = new Date(baseMs + deltaDays * 86400000);
+      const yyyy = String(d.getUTCFullYear()).padStart(4, "0");
+      const mm = String(d.getUTCMonth() + 1).padStart(2, "0");
+      const dd = String(d.getUTCDate()).padStart(2, "0");
+      const dayDir = path.join(sessionsRoot, yyyy, mm, dd);
+      const key = dayDir.toLowerCase();
+      if (checkedDayDirs.has(key)) continue;
+      checkedDayDirs.add(key);
+      const hit = scanSingleSessionDayDir(dayDir, suffix);
+      if (hit) return hit;
+    }
+  }
+
+  // 2. Recursive scan is strictly opt-in (privacy.readAccountUsageFiles) and budgeted.
+  if (!opts?.allowRecursive) return null;
+  const maxDirs = Number.isFinite(opts?.maxDirs) ? Number(opts.maxDirs) : 256;
+  const maxEntries = Number.isFinite(opts?.maxEntries) ? Number(opts.maxEntries) : 2000;
+  let dirsScanned = 0;
+  let entriesScanned = 0;
   const stack = [sessionsRoot];
-  while (stack.length > 0) {
+  while (stack.length > 0 && dirsScanned < maxDirs && entriesScanned < maxEntries) {
     const dir = stack.pop();
+    dirsScanned += 1;
     let entries;
     try {
       entries = fs.readdirSync(dir, { withFileTypes: true });
@@ -171,6 +231,8 @@ function findSessionRollout(codexHome, sessionId) {
     // Sort ascending so popping visits newest YYYY/MM/DD directories first.
     entries.sort((a, b) => a.name.localeCompare(b.name));
     for (const entry of entries) {
+      entriesScanned += 1;
+      if (entriesScanned > maxEntries) break;
       const fullPath = path.join(dir, entry.name);
       if (entry.isDirectory()) {
         stack.push(fullPath);
@@ -770,7 +832,7 @@ async function main() {
     }
     const targetSid = request.resumeSessionId || request.forkSessionId || null;
     if (allowAccountUsageFiles && targetSid && codexHomeForUsage) {
-      const preSessionPath = findSessionRollout(codexHomeForUsage, targetSid);
+      const preSessionPath = findSessionRollout(codexHomeForUsage, targetSid, { allowRecursive: true });
       const preTail = readRolloutTailQuotaAndUsage(preSessionPath);
       if (preTail?.totalTokenUsage) preRunTokenBaseline = preTail.totalTokenUsage;
       if (preTail?.rateLimits) {
@@ -950,7 +1012,12 @@ async function main() {
     }
   }
 
-  const sessionPath = sessionId ? findSessionRollout(codexHomeForUsage, sessionId) : null;
+  const sessionPath = sessionId
+    ? findSessionRollout(codexHomeForUsage, sessionId, {
+        allowRecursive: allowAccountUsageFiles,
+        fallbackTimestampMs: runStartMs,
+      })
+    : null;
   const turnCtx = readLatestTurnContext(sessionPath);
   const verifiedModel = turnCtx?.model || null;
   const verifiedEffort = turnCtx?.effort || null;

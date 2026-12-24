@@ -92,6 +92,8 @@ from .state import StateStore, atomic_write_bytes, atomic_write_json
 from .tasks import (
     resolve_caller_session_and_term as _resolve_caller_session_and_term,
     _card_id_for_session_or_term,
+    _is_stale_task_record,
+    _is_unconfirmed_pending_receipt,
     _parse_iso_utc,
     _resolve_now_utc,
     cancel_task,
@@ -4301,21 +4303,33 @@ def start_roundtable_round(
             )
 
             # Transition ONLY this participant from 'reserved' -> 'launching' immediately before spawn
-            def _mark_launching(state: dict[str, Any]) -> None:
+            def _mark_launching(state: dict[str, Any]) -> tuple[bool, None]:
                 rt_l = (state.get("roundtables") or {}).get(roundtable_id)
                 if not isinstance(rt_l, dict):
-                    return
+                    return False, None
                 rnd_l = _get_round_entry(rt_l, eff_round)
                 if rnd_l is None:
-                    return
+                    return False, None
                 att_l = (rnd_l.get("attempts") or {}).get(pid, [])[att_no - 1]
+                now_l = utc_now_iso()
+                changed = (
+                    att_l.get("status") != "launching"
+                    or "launcher_pid" not in att_l
+                    or att_l.get("launcher_pid") != my_pid
+                    or "launcher_started_at_ms" not in att_l
+                    or att_l.get("launcher_started_at_ms") != my_started_ms
+                    or "launch_token" not in att_l
+                    or att_l.get("launch_token") != launch_token
+                    or rt_l.get("updated_at") != now_l
+                )
                 att_l["status"] = "launching"
                 att_l["launcher_pid"] = my_pid
                 att_l["launcher_started_at_ms"] = my_started_ms
                 att_l["launch_token"] = launch_token
-                rt_l["updated_at"] = utc_now_iso()
+                rt_l["updated_at"] = now_l
+                return changed, None
 
-            store.mutate(_mark_launching)
+            store.mutate_explicit(_mark_launching)
 
             # Dispatch strictly as role="reviewer" with fresh session (resume/fork/thread=None)
             rc, dres = eff_dispatch(
@@ -4345,16 +4359,16 @@ def start_roundtable_round(
 
             now_post = utc_now_iso()
 
-            def _record_dispatch_outcome(state: dict[str, Any]) -> None:
+            def _record_dispatch_outcome(state: dict[str, Any]) -> tuple[bool, None]:
                 rt_m = (state.get("roundtables") or {}).get(roundtable_id)
                 if not isinstance(rt_m, dict):
-                    return
+                    return False, None
                 rnd_m = _get_round_entry(rt_m, eff_round)
                 if rnd_m is None:
-                    return
+                    return False, None
                 att_list_m = (rnd_m.get("attempts") or {}).get(pid)
                 if not isinstance(att_list_m, list) or len(att_list_m) < att_no:
-                    return
+                    return False, None
                 att_m = att_list_m[att_no - 1]
                 if rc == 0 and dres.get("ok"):
                     att_m["status"] = "launched"
@@ -4383,8 +4397,9 @@ def start_roundtable_round(
                     att_m["error"] = dres.get("error") or dres.get("message") or f"dispatch_rc_{rc}"
                 rt_m["revision"] = int(rt_m.get("revision", 0)) + 1
                 rt_m["updated_at"] = now_post
+                return True, None
 
-            store.mutate(_record_dispatch_outcome)
+            store.mutate_explicit(_record_dispatch_outcome)
 
             if rc == 0 and dres.get("ok"):
                 dispatched_results.append(
@@ -4411,12 +4426,15 @@ def start_roundtable_round(
                     }
                 )
 
-        def _finalize_start_status(state: dict[str, Any]) -> str:
+        def _finalize_start_status(state: dict[str, Any]) -> tuple[bool, str]:
             rt_m = (state.get("roundtables") or {}).get(roundtable_id)
             if not isinstance(rt_m, dict):
-                return "unknown"
+                return False, "unknown"
             rnd_m = _get_round_entry(rt_m, eff_round)
-            if str(rt_m.get("status") or "") not in TERMINAL_ROUNDTABLE_STATUSES:
+            prev_rt_st = rt_m.get("status")
+            prev_rnd_st = rnd_m.get("status") if rnd_m is not None else None
+            prev_upd = rt_m.get("updated_at")
+            if str(prev_rt_st or "") not in TERMINAL_ROUNDTABLE_STATUSES:
                 if dispatched_results:
                     rt_m["status"] = "collecting"
                     if rnd_m is not None:
@@ -4425,10 +4443,16 @@ def start_roundtable_round(
                     rt_m["status"] = "attention_required"
                     if rnd_m is not None:
                         rnd_m["status"] = "incomplete"
-            rt_m["updated_at"] = utc_now_iso()
-            return str(rt_m["status"])
+            now_f = utc_now_iso()
+            rt_m["updated_at"] = now_f
+            changed = (
+                rt_m.get("status") != prev_rt_st
+                or (rnd_m is not None and rnd_m.get("status") != prev_rnd_st)
+                or now_f != prev_upd
+            )
+            return changed, str(rt_m["status"])
 
-        final_status = store.mutate(_finalize_start_status)
+        final_status = store.mutate_explicit(_finalize_start_status)
         return {
             "ok": len(launch_errors) == 0,
             "already_started": False,
@@ -4444,6 +4468,291 @@ def start_roundtable_round(
     finally:
         with _ACTIVE_LAUNCH_TOKENS_LOCK:
             _ACTIVE_LAUNCH_TOKENS.discard(launch_token)
+
+
+def _roundtable_file_sig(path: Path) -> tuple[int, int, int, int, int] | None:
+    """Return (dev, ino, mtime_ns, ctime_ns, size) for change detection, including same-tick atomic replace."""
+    try:
+        st = path.stat()
+        return (
+            int(st.st_dev),
+            int(st.st_ino),
+            int(st.st_mtime_ns),
+            int(st.st_ctime_ns),
+            int(st.st_size),
+        )
+    except OSError:
+        return None
+
+
+def _roundtable_watched_files_sig(
+    paths: Sequence[Path],
+) -> tuple[tuple[str, tuple[int, int, int, int, int] | None], ...]:
+    return tuple((str(p), _roundtable_file_sig(p)) for p in paths)
+
+
+def _inspect_round_sync_readonly(
+    store: StateStore,
+    state: Mapping[str, Any],
+    rt_id: str,
+    round_number: int,
+    *,
+    now_dt: datetime,
+) -> dict[str, Any]:
+    """Read-only mirror of _sync_round_attempts_unlocked to avoid unnecessary write locks while waiting.
+
+    Computes the exact sync summary, whether _sync_round_attempts_unlocked would mutate state or
+    seal artifacts, the earliest pending reviewer deadline, watched artifact paths, and active
+    reviewer tasks/launchers that need liveness tracking.
+    """
+    rts = state.get("roundtables") or {}
+    rt = rts.get(rt_id)
+    if not isinstance(rt, Mapping):
+        raise RoundtableError(f"Roundtable not found: {rt_id}", code="roundtable_not_found")
+    rnd = _get_round_entry(rt, round_number)
+    if rnd is None:
+        raise RoundtableError(
+            f"Round {round_number} not found in roundtable {rt_id}",
+            code="round_not_found",
+        )
+
+    rt_dir = _rt_dir(store, rt_id)
+    rdir = _round_dir(rt_dir, round_number)
+    tasks_map = state.get("tasks") if isinstance(state.get("tasks"), Mapping) else {}
+    reviewer_ids = list((rt.get("reviewers") or {}).keys())
+
+    attention: list[dict[str, Any]] = []
+    overdue: list[dict[str, Any]] = []
+    ambiguous: list[dict[str, Any]] = []
+    pending: list[str] = []
+    failed: list[dict[str, Any]] = []
+    completed: list[str] = []
+    needs_mutation = ("attempts" not in rnd) or ("accepted_attempt" not in rnd)
+
+    watched_paths: list[Path] = [rdir / "packet.json", rdir / "responses.json"]
+    watched_seen: set[str] = {str(p) for p in watched_paths}
+    active_tasks: list[Mapping[str, Any]] = []
+    launching_claimers: list[tuple[Any, Any, Any]] = []
+    earliest_deadline_dt: datetime | None = None
+
+    def _watch_path(raw: Any) -> None:
+        if isinstance(raw, str) and raw.strip():
+            p = Path(raw.strip())
+            key = str(p)
+            if key not in watched_seen:
+                watched_seen.add(key)
+                watched_paths.append(p)
+
+    attempts_map = rnd.get("attempts") if isinstance(rnd.get("attempts"), Mapping) else {}
+
+    for pid in reviewer_ids:
+        att_list = attempts_map.get(pid)
+        if not isinstance(att_list, list) or not att_list:
+            pending.append(pid)
+            continue
+
+        non_detached = [
+            a
+            for a in att_list
+            if not a.get("detached")
+            and not a.get("superseded")
+            and str(a.get("status") or "") not in ("detached", "superseded", "superseded_completed")
+        ]
+        if not non_detached:
+            failed.append({"participant_id": pid, "reason": "detached"})
+            continue
+        latest_att = non_detached[-1]
+        latest_no = int(latest_att.get("attempt_no", 1))
+
+        for att in att_list:
+            if att.get("detached") or str(att.get("status") or "") == "detached":
+                continue
+            att_no = int(att.get("attempt_no", 1))
+            att_status = str(att.get("status") or "")
+            tid = att.get("task_id")
+            is_latest = att_no == latest_no and not att.get("superseded")
+            _watch_path(att.get("result_path"))
+
+            trec = tasks_map.get(tid) if (tid and isinstance(tasks_map.get(tid), Mapping)) else None
+            if trec is not None:
+                _watch_path(trec.get("result_path"))
+
+            if att_status == "launching":
+                lpid = att.get("launcher_pid")
+                lstart = att.get("launcher_started_at_ms")
+                ltok = att.get("launch_token")
+                if trec is not None:
+                    srec = trec.get("start_receipt")
+                    if (
+                        (isinstance(srec, Mapping) and srec.get("status") == "launched")
+                        or trec.get("wrapper_pid")
+                        or str(trec.get("status") or "")
+                        in ("running", "completed", "failed", "waiting_approval", "waiting_user")
+                    ):
+                        att_status = "launched"
+                        needs_mutation = True
+                    elif isinstance(srec, Mapping) and srec.get("status") == "unconfirmed":
+                        att_status = "ambiguous"
+                        needs_mutation = True
+                else:
+                    launching_claimers.append((lpid, lstart, ltok))
+                    if not _is_claimer_live(lpid, lstart, ltok):
+                        att_status = "ambiguous"
+                        needs_mutation = True
+
+            if att_status == "ambiguous":
+                if is_latest:
+                    ambiguous.append({"participant_id": pid, "attempt_no": att_no, "error": att.get("error")})
+                continue
+
+            if trec is None:
+                if is_latest and att_status in ("reserved", "launching"):
+                    pending.append(pid)
+                elif is_latest and att_status in ("failed", "cancelled"):
+                    failed.append({"participant_id": pid, "attempt_no": att_no, "status": att_status, "error": att.get("error")})
+                continue
+
+            t_status = str(trec.get("status") or "")
+            t_sub = str(trec.get("sub_state") or "")
+            srec = trec.get("start_receipt")
+            if (
+                t_status in ("queued", "running", "waiting_approval", "cancelling", "stop_unconfirmed")
+                or (isinstance(srec, Mapping) and srec.get("status") == "pending")
+            ):
+                active_tasks.append(trec)
+
+            if isinstance(srec, Mapping) and srec.get("status") == "unconfirmed":
+                needs_mutation = True
+                if is_latest:
+                    ambiguous.append({"participant_id": pid, "attempt_no": att_no, "task_id": tid, "error": "unconfirmed_start_receipt"})
+                continue
+
+            if t_status in ("waiting_approval", "waiting_user") or (
+                t_status in ("running", "queued") and t_sub in ("waiting_approval", "waiting_user")
+            ):
+                if is_latest:
+                    attention.append(
+                        {
+                            "participant_id": pid,
+                            "attempt_no": att_no,
+                            "task_id": tid,
+                            "work_id": att.get("work_id"),
+                            "status": t_status,
+                            "sub_state": t_sub or None,
+                        }
+                    )
+                continue
+
+            if t_status == "completed":
+                if not is_latest:
+                    if att.get("status") != "superseded_completed" or not att.get("superseded"):
+                        needs_mutation = True
+                    continue
+                if att.get("status") == "completed" and att.get("accepted_for_voting"):
+                    completed.append(pid)
+                    continue
+                needs_mutation = True
+                completed.append(pid)
+                continue
+
+            if t_status in ("failed", "cancelled", "taken_over"):
+                if att.get("status") != t_status:
+                    needs_mutation = True
+                if is_latest:
+                    failed.append(
+                        {
+                            "participant_id": pid,
+                            "attempt_no": att_no,
+                            "task_id": tid,
+                            "work_id": att.get("work_id"),
+                            "status": t_status,
+                            "error": trec.get("error_reason") or t_status,
+                        }
+                    )
+                continue
+
+            if is_latest:
+                dl_dt = _parse_iso_utc(trec.get("deadline_at"))
+                if dl_dt is not None:
+                    if earliest_deadline_dt is None or dl_dt < earliest_deadline_dt:
+                        earliest_deadline_dt = dl_dt
+                    if now_dt >= dl_dt:
+                        overdue.append(
+                            {
+                                "participant_id": pid,
+                                "attempt_no": att_no,
+                                "task_id": tid,
+                                "work_id": att.get("work_id"),
+                                "deadline_at": trec.get("deadline_at"),
+                                "overdue_seconds": round((now_dt - dl_dt).total_seconds(), 2),
+                            }
+                        )
+                pending.append(pid)
+
+    rt_status = rt.get("status")
+    rnd_status = rnd.get("status")
+    if str(rt_status or "") not in TERMINAL_ROUNDTABLE_STATUSES:
+        if ambiguous:
+            if rt_status != "recovery_required" or rnd_status != "recovery_required":
+                needs_mutation = True
+        elif attention:
+            if rt_status != "attention_required":
+                needs_mutation = True
+        elif not pending:
+            if not failed and len(completed) == len(reviewer_ids):
+                if rnd_status != "round_complete" or rt_status != "round_complete":
+                    needs_mutation = True
+            elif failed:
+                if rnd_status != "incomplete" or rt_status != "attention_required":
+                    needs_mutation = True
+        elif (rnd.get("host_answer") or {}).get("sealed"):
+            if rt_status != "collecting" or rnd_status != "collecting":
+                needs_mutation = True
+
+    sync_res = {
+        "round": round_number,
+        "completed": completed,
+        "pending": pending,
+        "failed": failed,
+        "attention": attention,
+        "overdue": overdue,
+        "ambiguous": ambiguous,
+        "round_status": rnd_status,
+        "roundtable_status": rt_status,
+        "mutated": False,
+    }
+    return {
+        "sync_res": sync_res,
+        "needs_mutation": needs_mutation,
+        "earliest_deadline_dt": earliest_deadline_dt,
+        "watched_paths": tuple(watched_paths),
+        "active_tasks": tuple(active_tasks),
+        "launching_claimers": tuple(launching_claimers),
+    }
+
+
+def _round_has_dead_or_stale_activity(
+    active_tasks: Sequence[Mapping[str, Any]],
+    launching_claimers: Sequence[tuple[Any, Any, Any]],
+    *,
+    now_dt: datetime,
+    get_start_time_ms: Callable[[int], Any] | None = None,
+    liveness_fn: Callable[[int, int | None], tuple[str, int | None]] | None = None,
+) -> tuple[bool, bool]:
+    """Return (has_stale_task, has_dead_launcher) for this round's active attempts without disk I/O."""
+    has_stale_task = False
+    for trec in active_tasks:
+        if _is_stale_task_record(trec, get_start_time_ms, liveness_fn=liveness_fn) or _is_unconfirmed_pending_receipt(
+            trec, get_start_time_ms, liveness_fn=liveness_fn, now_dt=now_dt
+        ):
+            has_stale_task = True
+            break
+    has_dead_launcher = False
+    for lpid, lstart, ltok in launching_claimers:
+        if not _is_claimer_live(lpid, lstart, ltok):
+            has_dead_launcher = True
+            break
+    return has_stale_task, has_dead_launcher
 
 
 def wait_roundtable_round(
@@ -4468,6 +4777,7 @@ def wait_roundtable_round(
     step = max(0.05, float(poll_interval))
     deadline_mono = (time.monotonic() + float(timeout)) if timeout is not None else None
 
+    state0_sig = _roundtable_file_sig(store.state_path)
     state0 = store.load()
     rt0 = (state0.get("roundtables") or {}).get(roundtable_id)
     if not isinstance(rt0, Mapping):
@@ -4494,16 +4804,155 @@ def wait_roundtable_round(
     )
     eff_round = int(round_number) if round_number is not None else int(rt0.get("current_round", 1))
 
+    # Full-state reconcile follows tasks.py cadence (5s on real OS, per-poll when liveness mocks are injected).
+    # Active round reviewers and launching claimers are checked directly in memory with zero disk I/O.
+    reconcile_cadence = (
+        step
+        if (liveness_fn is not None or get_start_time_ms is not None)
+        else max(5.0, step)
+    )
+    cached_state: dict[str, Any] | None = None
+    last_state_sig: tuple[int, int, int, int, int] | None = None
+    last_watched_sig: tuple[tuple[str, tuple[int, int, int, int, int] | None], ...] | None = None
+    watched_paths: tuple[Path, ...] = ()
+    active_tasks: tuple[Mapping[str, Any], ...] = ()
+    launching_claimers: tuple[tuple[Any, Any, Any], ...] = ()
+    earliest_deadline_dt: datetime | None = None
+    cached_sync_res: dict[str, Any] | None = None
+    last_reconcile_mono = -1e9
+    initial_preloaded: dict[str, Any] | None = state0
+
+    def _reload_state() -> tuple[dict[str, Any], tuple[int, int, int, int, int] | None]:
+        sig_before = _roundtable_file_sig(store.state_path)
+        return store.load(), sig_before
+
     while True:
-        reconcile_tasks(
-            store, get_start_time_ms=get_start_time_ms, liveness_fn=liveness_fn
-        )
+        now_mono = time.monotonic()
         now_dt = _resolve_now_utc(now_fn)
-        sync_res = store.mutate(
-            lambda st: _sync_round_attempts_unlocked(
-                store, st, roundtable_id, eff_round, now_dt=now_dt
-            )
+        cur_state_sig = _roundtable_file_sig(store.state_path)
+        cur_watched_sig = (
+            _roundtable_watched_files_sig(watched_paths)
+            if cached_state is not None
+            else None
         )
+        state_changed = (
+            cached_state is None
+            or cur_state_sig != last_state_sig
+            or (cur_state_sig is not None and cur_state_sig[1] == 0)
+        )
+        watched_changed = (
+            cached_state is not None
+            and cur_watched_sig != last_watched_sig
+        )
+        deadline_due = (
+            earliest_deadline_dt is not None and now_dt >= earliest_deadline_dt
+        )
+
+        has_stale_round_task = False
+        has_dead_launcher = False
+        if cached_state is not None and not state_changed and (active_tasks or launching_claimers):
+            has_stale_round_task, has_dead_launcher = _round_has_dead_or_stale_activity(
+                active_tasks,
+                launching_claimers,
+                now_dt=now_dt,
+                get_start_time_ms=get_start_time_ms,
+                liveness_fn=liveness_fn,
+            )
+
+        need_full_reconcile = (
+            cached_state is None
+            or watched_changed
+            or has_stale_round_task
+            or deadline_due
+            or (now_mono - last_reconcile_mono) >= reconcile_cadence
+        )
+
+        did_reconcile_write = False
+        if need_full_reconcile:
+            if initial_preloaded is not None and cur_state_sig == state0_sig:
+                pre_st: dict[str, Any] | None = initial_preloaded
+                sig_for_pre = state0_sig
+            elif not state_changed and cached_state is not None:
+                pre_st = cached_state
+                sig_for_pre = last_state_sig
+            else:
+                pre_st, sig_for_pre = _reload_state()
+            initial_preloaded = None
+            rec_out = reconcile_tasks(
+                store,
+                get_start_time_ms=get_start_time_ms,
+                liveness_fn=liveness_fn,
+                return_state=True,
+                preloaded_state=pre_st,
+            )
+            last_reconcile_mono = time.monotonic()
+            if rec_out.get("count") or rec_out["state"] is not pre_st:
+                did_reconcile_write = True
+                cached_state, last_state_sig = _reload_state()
+            else:
+                cached_state = rec_out["state"]
+                last_state_sig = sig_for_pre
+        elif state_changed:
+            initial_preloaded = None
+            cached_state, last_state_sig = _reload_state()
+
+        assert cached_state is not None
+
+        need_eval = (
+            cached_sync_res is None
+            or state_changed
+            or watched_changed
+            or did_reconcile_write
+            or has_dead_launcher
+            or deadline_due
+        )
+        if need_eval:
+            insp = _inspect_round_sync_readonly(
+                store, cached_state, roundtable_id, eff_round, now_dt=now_dt
+            )
+            watched_paths = insp["watched_paths"]
+            active_tasks = insp["active_tasks"]
+            launching_claimers = insp["launching_claimers"]
+            earliest_deadline_dt = insp["earliest_deadline_dt"]
+            last_watched_sig = _roundtable_watched_files_sig(watched_paths)
+
+            enter_tx = bool(
+                insp["needs_mutation"]
+                or insp["sync_res"]["overdue"]
+                or watched_changed
+                or deadline_due
+                or has_dead_launcher
+            )
+            if enter_tx:
+                sync_res = store.mutate(
+                    lambda st: _sync_round_attempts_unlocked(
+                        store, st, roundtable_id, eff_round, now_dt=now_dt
+                    )
+                )
+                cached_sync_res = sync_res
+                if sync_res.get("mutated") or watched_changed:
+                    # Refresh snapshot/signatures so subsequent polls stay aligned if we keep waiting
+                    if (
+                        not sync_res["ambiguous"]
+                        and not sync_res["attention"]
+                        and not sync_res["overdue"]
+                        and sync_res["pending"]
+                    ):
+                        cached_state, last_state_sig = _reload_state()
+                        insp2 = _inspect_round_sync_readonly(
+                            store, cached_state, roundtable_id, eff_round, now_dt=now_dt
+                        )
+                        if insp2["watched_paths"] != watched_paths:
+                            watched_paths = insp2["watched_paths"]
+                            last_watched_sig = _roundtable_watched_files_sig(watched_paths)
+                        active_tasks = insp2["active_tasks"]
+                        launching_claimers = insp2["launching_claimers"]
+                        earliest_deadline_dt = insp2["earliest_deadline_dt"]
+            else:
+                sync_res = insp["sync_res"]
+                cached_sync_res = sync_res
+        else:
+            sync_res = cached_sync_res
 
         if sync_res["ambiguous"]:
             return (
@@ -4576,7 +5025,12 @@ def wait_roundtable_round(
 
         sleep_for = step
         if deadline_mono is not None:
-            sleep_for = min(step, max(0.01, deadline_mono - time.monotonic()))
+            sleep_for = min(sleep_for, max(0.01, deadline_mono - time.monotonic()))
+        if earliest_deadline_dt is not None and now_fn is None:
+            rem_dl = (earliest_deadline_dt - datetime.now(timezone.utc)).total_seconds()
+            if rem_dl <= 0.0:
+                continue
+            sleep_for = min(sleep_for, max(0.01, rem_dl))
         time.sleep(sleep_for)
 
 
@@ -5381,6 +5835,7 @@ def retry_roundtable_participant(
             "completed_at": None,
             "launcher_pid": my_pid,
             "launcher_started_at_ms": my_started_ms,
+            "launch_token": launch_token,
             "accepted_for_voting": False,
             "superseded": False,
             "detached": False,
@@ -5406,102 +5861,110 @@ def retry_roundtable_participant(
             "rt_snapshot": copy.deepcopy(rt),
         }
 
-    rplan = store.mutate(_op_reserve_retry)
-    att_no = rplan["attempt_no"]
-    rcfg = rplan["reviewer_cfg"]
-    rt_snap = rplan["rt_snapshot"]
-    snap = copy.deepcopy(rcfg["target_snapshot"])
+    launch_token = f"retry_{uuid.uuid4().hex}"
+    with _ACTIVE_LAUNCH_TOKENS_LOCK:
+        _ACTIVE_LAUNCH_TOKENS.add(launch_token)
+    try:
+        rplan = store.mutate(_op_reserve_retry)
+        att_no = rplan["attempt_no"]
+        rcfg = rplan["reviewer_cfg"]
+        rt_snap = rplan["rt_snapshot"]
+        snap = copy.deepcopy(rcfg["target_snapshot"])
 
-    # CRITICAL INVARIANT: read STRICTLY from round N's frozen packet.json (ZERO current-round peer answers!)
-    rt_dir = _rt_dir(store, roundtable_id)
-    rdir = _round_dir(rt_dir, round_number)
-    packet = json.loads((rdir / "packet.json").read_text(encoding="utf-8-sig"))
-    brief_text = render_participant_brief(
-        roundtable_id=roundtable_id,
-        title=str(rt_snap["title"]),
-        round_number=round_number,
-        packet=packet,
-        participant_id=participant_id,
-        all_participants=list(rt_snap["participants"]),
-        is_host=False,
-    )
+        # CRITICAL INVARIANT: read STRICTLY from round N's frozen packet.json (ZERO current-round peer answers!)
+        rt_dir = _rt_dir(store, roundtable_id)
+        rdir = _round_dir(rt_dir, round_number)
+        packet = json.loads((rdir / "packet.json").read_text(encoding="utf-8-sig"))
+        brief_text = render_participant_brief(
+            roundtable_id=roundtable_id,
+            title=str(rt_snap["title"]),
+            round_number=round_number,
+            packet=packet,
+            participant_id=participant_id,
+            all_participants=list(rt_snap["participants"]),
+            is_host=False,
+        )
 
-    rc, dres = eff_dispatch(
-        store,
-        to=str(rcfg["to"]),
-        model=snap.get("resolvedModel"),
-        brief_text=brief_text,
-        role="reviewer",
-        cwd=cwd_path,
-        card_id=rt_snap.get("card_id"),
-        resume_sid=None,
-        fork_sid=None,
-        thread_of=None,
-        title=f"[RT {roundtable_id} R{round_number} retry#{att_no}] {participant_id}: {rt_snap['title']}",
-        eta=eta,
-        requested_by="user" if caller_ident.caller == "human" else "model",
-        target_snapshot_override=snap,
-        config_dir=config_dir,
-        env=env_map,
-        get_ancestors=get_ancestors,
-        get_start_time_ms=start_fn,
-        proc_map=proc_map,
-        cmdline_fn=cmdline_fn,
-        ui_verify_fn=ui_verify_fn,
-        _verified_caller=caller_ident,
-    )
+        rc, dres = eff_dispatch(
+            store,
+            to=str(rcfg["to"]),
+            model=snap.get("resolvedModel"),
+            brief_text=brief_text,
+            role="reviewer",
+            cwd=cwd_path,
+            card_id=rt_snap.get("card_id"),
+            resume_sid=None,
+            fork_sid=None,
+            thread_of=None,
+            title=f"[RT {roundtable_id} R{round_number} retry#{att_no}] {participant_id}: {rt_snap['title']}",
+            eta=eta,
+            requested_by="user" if caller_ident.caller == "human" else "model",
+            target_snapshot_override=snap,
+            config_dir=config_dir,
+            env=env_map,
+            get_ancestors=get_ancestors,
+            get_start_time_ms=start_fn,
+            proc_map=proc_map,
+            cmdline_fn=cmdline_fn,
+            ui_verify_fn=ui_verify_fn,
+            _verified_caller=caller_ident,
+        )
 
-    now_post = utc_now_iso()
+        now_post = utc_now_iso()
 
-    def _record_retry(state: dict[str, Any]) -> None:
-        rt_m = state["roundtables"][roundtable_id]
-        rnd_m = _get_round_entry(rt_m, round_number)
-        assert rnd_m is not None
-        att_m = rnd_m["attempts"][participant_id][att_no - 1]
-        if rc == 0 and dres.get("ok"):
-            att_m["status"] = "launched"
-            att_m["task_id"] = dres.get("task_id")
-            att_m["work_id"] = dres.get("work_id")
-            att_m["launched_at"] = now_post
-            att_m["result_path"] = dres.get("result_path")
-            att_m["brief_path"] = dres.get("brief_path")
-            tid_m = dres.get("task_id")
-            wid_m = dres.get("work_id")
-            if tid_m and isinstance(state.get("tasks", {}).get(tid_m), dict):
-                state["tasks"][tid_m]["roundtable_id"] = roundtable_id
-                state["tasks"][tid_m]["roundtable_round"] = round_number
-                state["tasks"][tid_m]["roundtable_participant"] = participant_id
-                state["tasks"][tid_m]["roundtable_attempt"] = att_no
-            if wid_m and isinstance(state.get("works", {}).get(wid_m), dict):
-                state["works"][wid_m]["roundtable_id"] = roundtable_id
-                state["works"][wid_m]["roundtable_round"] = round_number
-                state["works"][wid_m]["roundtable_participant"] = participant_id
-        else:
-            att_m["status"] = "failed"
-            att_m["task_id"] = dres.get("task_id")
-            att_m["work_id"] = dres.get("work_id")
-            att_m["completed_at"] = now_post
-            att_m["error"] = dres.get("error") or dres.get("message") or f"dispatch_rc_{rc}"
-        rt_m["revision"] = int(rt_m.get("revision", 0)) + 1
-        rt_m["updated_at"] = now_post
+        def _record_retry(state: dict[str, Any]) -> tuple[bool, None]:
+            rt_m = state["roundtables"][roundtable_id]
+            rnd_m = _get_round_entry(rt_m, round_number)
+            assert rnd_m is not None
+            att_m = rnd_m["attempts"][participant_id][att_no - 1]
+            if rc == 0 and dres.get("ok"):
+                att_m["status"] = "launched"
+                att_m["task_id"] = dres.get("task_id")
+                att_m["work_id"] = dres.get("work_id")
+                att_m["launched_at"] = now_post
+                att_m["result_path"] = dres.get("result_path")
+                att_m["brief_path"] = dres.get("brief_path")
+                tid_m = dres.get("task_id")
+                wid_m = dres.get("work_id")
+                if tid_m and isinstance(state.get("tasks", {}).get(tid_m), dict):
+                    state["tasks"][tid_m]["roundtable_id"] = roundtable_id
+                    state["tasks"][tid_m]["roundtable_round"] = round_number
+                    state["tasks"][tid_m]["roundtable_participant"] = participant_id
+                    state["tasks"][tid_m]["roundtable_attempt"] = att_no
+                if wid_m and isinstance(state.get("works", {}).get(wid_m), dict):
+                    state["works"][wid_m]["roundtable_id"] = roundtable_id
+                    state["works"][wid_m]["roundtable_round"] = round_number
+                    state["works"][wid_m]["roundtable_participant"] = participant_id
+            else:
+                att_m["status"] = "failed"
+                att_m["task_id"] = dres.get("task_id")
+                att_m["work_id"] = dres.get("work_id")
+                att_m["completed_at"] = now_post
+                att_m["error"] = dres.get("error") or dres.get("message") or f"dispatch_rc_{rc}"
+            rt_m["revision"] = int(rt_m.get("revision", 0)) + 1
+            rt_m["updated_at"] = now_post
+            return True, None
 
-    store.mutate(_record_retry)
+        store.mutate_explicit(_record_retry)
 
-    return {
-        "ok": rc == 0 and bool(dres.get("ok")),
-        "roundtable_id": roundtable_id,
-        "round": round_number,
-        "participant_id": participant_id,
-        "attempt_no": att_no,
-        "attempt_key": rplan["attempt_key"],
-        "packet_id": packet.get("packet_id"),
-        "packet_sha256": packet.get("packet_sha256"),
-        "task_id": dres.get("task_id"),
-        "work_id": dres.get("work_id"),
-        "brief_path": dres.get("brief_path"),
-        "result_path": dres.get("result_path"),
-        "error": None if (rc == 0 and dres.get("ok")) else (dres.get("error") or dres.get("message")),
-    }
+        return {
+            "ok": rc == 0 and bool(dres.get("ok")),
+            "roundtable_id": roundtable_id,
+            "round": round_number,
+            "participant_id": participant_id,
+            "attempt_no": att_no,
+            "attempt_key": rplan["attempt_key"],
+            "packet_id": packet.get("packet_id"),
+            "packet_sha256": packet.get("packet_sha256"),
+            "task_id": dres.get("task_id"),
+            "work_id": dres.get("work_id"),
+            "brief_path": dres.get("brief_path"),
+            "result_path": dres.get("result_path"),
+            "error": None if (rc == 0 and dres.get("ok")) else (dres.get("error") or dres.get("message")),
+        }
+    finally:
+        with _ACTIVE_LAUNCH_TOKENS_LOCK:
+            _ACTIVE_LAUNCH_TOKENS.discard(launch_token)
 
 
 def _validate_agreement_conditions(

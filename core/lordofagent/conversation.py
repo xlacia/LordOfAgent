@@ -50,6 +50,7 @@ from .transcripts import (
     _extract_codex_response_text,
     _extract_codex_user_event_text,
     _find_codex_ancestor_file,
+    read_account_usage_files_enabled,
     _is_codex_user_message_event,
     _is_codex_user_response_item,
     _is_nonzero_uuid,
@@ -1248,8 +1249,13 @@ def _scan_codex_segment_metas(
     end_byte_offset: Any = None,
     depth: int = 0,
     seen: set[str] | None = None,
+    allow_recursive_search: bool = False,
+    lookup_budget: dict[str, Any] | None = None,
+    status_out: dict[str, Any] | None = None,
 ) -> list[_CodexMeta]:
     if depth >= 32 or not path.exists():
+        if status_out is not None:
+            status_out["earlier_history_missing"] = True
         return []
     if seen is None:
         seen = set()
@@ -1297,11 +1303,18 @@ def _scan_codex_segment_metas(
                     )
                 )
     except OSError:
+        if status_out is not None:
+            status_out["earlier_history_missing"] = True
         return []
 
     earlier: list[_CodexMeta] = []
     if isinstance(history_base, dict) and isinstance(history_base.get("thread_id"), str):
-        anc_path = _find_codex_ancestor_file(path, history_base["thread_id"])
+        anc_path = _find_codex_ancestor_file(
+            path,
+            history_base["thread_id"],
+            allow_recursive_search=allow_recursive_search,
+            lookup_budget=lookup_budget,
+        )
         if anc_path is not None:
             earlier = _scan_codex_segment_metas(
                 anc_path,
@@ -1311,11 +1324,16 @@ def _scan_codex_segment_metas(
                 end_byte_offset=history_base.get("end_byte_offset"),
                 depth=depth + 1,
                 seen=seen,
+                allow_recursive_search=allow_recursive_search,
+                lookup_budget=lookup_budget,
+                status_out=status_out,
             )
             if end_ord is not None:
                 earlier = [
                     m for m in earlier if m.ordinal is None or m.ordinal < end_ord
                 ]
+        elif status_out is not None:
+            status_out["earlier_history_missing"] = True
 
     if depth == 0:
         return earlier + raw_own
@@ -1436,10 +1454,18 @@ def _read_codex_turns_bounded(
     last_n: int | None = None,
     turns_spec: Sequence[int] | None = None,
     include_tools: bool = False,
+    allow_recursive_search: bool = False,
+    lookup_budget: dict[str, Any] | None = None,
+    status_out: dict[str, Any] | None = None,
 ) -> tuple[list[ConversationTurn], int, list[int]]:
     file_table: list[Path] = []
     metas = _scan_codex_segment_metas(
-        path, file_table=file_table, include_tools=include_tools
+        path,
+        file_table=file_table,
+        include_tools=include_tools,
+        allow_recursive_search=allow_recursive_search,
+        lookup_budget=lookup_budget,
+        status_out=status_out,
     )
 
     um_turn_ids: set[str] = {
@@ -1768,6 +1794,9 @@ def read_transcript_turns_bounded(
     last_n: int | None = None,
     turns_spec: Sequence[int] | None = None,
     include_tools: bool = False,
+    allow_recursive_search: bool = False,
+    lookup_budget: dict[str, Any] | None = None,
+    status_out: dict[str, Any] | None = None,
 ) -> tuple[list[ConversationTurn], int, list[int]]:
     """Read selected visible turns with bounded memory and exact turn-picker numbering."""
     validate_cli(cli)
@@ -1778,7 +1807,13 @@ def read_transcript_turns_bounded(
         )
     if cli == "codex":
         return _read_codex_turns_bounded(
-            p, last_n=last_n, turns_spec=turns_spec, include_tools=include_tools
+            p,
+            last_n=last_n,
+            turns_spec=turns_spec,
+            include_tools=include_tools,
+            allow_recursive_search=allow_recursive_search,
+            lookup_budget=lookup_budget,
+            status_out=status_out,
         )
     return _read_agy_turns_bounded(
         p, last_n=last_n, turns_spec=turns_spec, include_tools=include_tools
@@ -1847,6 +1882,7 @@ def render_conversation_markdown(
     include_tools: bool,
     resolution: str,
     missing_turns: Sequence[int] = (),
+    earlier_history_missing: bool = False,
 ) -> str:
     cli = str(session_info.get("cli") or "")
     assistant_label = CLI_ASSISTANT_LABELS.get(cli, cli)
@@ -1868,6 +1904,10 @@ def render_conversation_markdown(
         f"- Card: {card_disp} | Turns: {turns_disp} of {total_turns} | Mode: {mode_disp} | Match: {resolution}",
         "- Read-only snapshot (target session was not woken or messaged).",
     ]
+    if earlier_history_missing:
+        lines.append(
+            "- Note: earlier inherited conversation history is missing (ancestor rollout not found)."
+        )
     if missing_turns:
         lines.append(
             f"- Note: requested turn(s) out of range (1..{total_turns}): {format_turns_csv(missing_turns)}"
@@ -2200,13 +2240,18 @@ def read_conversation(
         }
         return 2, payload, msg
 
+    allow_recursive_ancestors = read_account_usage_files_enabled(config_dir, env=env)
+    read_status: dict[str, Any] = {"earlier_history_missing": False}
     turns, total_turns, missing_turns = read_transcript_turns_bounded(
         resolved_cli,
         Path(tpath_str),
         last_n=last_n,
         turns_spec=parsed_turns,
         include_tools=include_tools,
+        allow_recursive_search=allow_recursive_ancestors,
+        status_out=read_status,
     )
+    earlier_history_missing = bool(read_status["earlier_history_missing"])
 
     if parsed_turns is not None and not turns:
         msg = (
@@ -2219,6 +2264,7 @@ def read_conversation(
             "session": _public_candidate(selected),
             "total_turns": total_turns,
             "requested_turns": parsed_turns,
+            "earlier_history_missing": earlier_history_missing,
             "message": msg,
             "caller": caller_ctx.to_dict(),
         }
@@ -2238,6 +2284,7 @@ def read_conversation(
         include_tools=include_tools,
         resolution=reason,
         missing_turns=missing_turns,
+        earlier_history_missing=earlier_history_missing,
     )
     payload = {
         "ok": True,
@@ -2249,6 +2296,7 @@ def read_conversation(
         "total_turns": total_turns,
         "turns_included": [int(t["turn"]) for t in rendered_turns],
         "missing_turns": missing_turns,
+        "earlier_history_missing": earlier_history_missing,
         "include_tools": bool(include_tools),
         "full": bool(full),
         "max_turn_chars": max_turn_chars,

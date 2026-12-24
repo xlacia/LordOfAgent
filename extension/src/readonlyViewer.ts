@@ -51,7 +51,7 @@ export class LoaReadOnlyContentProvider
   }
 
   /**
-   * Release open document content on close into a strictly byte-bounded recent cache (Audit §18.1).
+   * Release open document content on close into a strictly byte-bounded recent cache.
    */
   releaseDocument(uriOrKey: vscode.Uri | string): void {
     const key = typeof uriOrKey === "string" ? uriOrKey : uriOrKey.toString();
